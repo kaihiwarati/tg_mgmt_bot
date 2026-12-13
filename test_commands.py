@@ -165,6 +165,34 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await bot.cb_menu(e)
         self.assertIn("|", bot.get_setting(-100, "wyr_opts_111"))
 
+    async def test_home_and_navigation(self):
+        self.assertIn("startgroup=true", bot.start_buttons(True)[0][0].url)
+        self.assertEqual(bot.start_buttons(False)[0][0].data, b"ui:admin")
+        self.assertIn("Group pulse", bot.start_hero("Kai", -100))
+        self.assertIn("Bot status", bot.start_hero("Kai", 33))
+        for action in ("dir:0", "dir:1", "close", "day", "all", "setup", "about"):
+            e = self.button_event(action)
+            await bot.cb_menu(e)
+            e.edit.assert_awaited_once()
+        e = self.button_event("mine")
+        await bot.cb_menu(e)
+        e.edit.assert_not_called()
+        e.chat_id = 4
+        await bot.cb_menu(e)
+        e.edit.assert_awaited_once()
+
+    def test_rankings_do_not_mix_chats(self):
+        for chat, uid, name in [(-100, 4, "Blue"), (-200, 5, "Red")]:
+            bot.increment_messages(chat, uid)
+            bot.cur.execute("INSERT INTO streaks(chat_id,user_id,name,today_count,last_counted) VALUES (?,?,?,1,?)",
+                            (chat, uid, name, bot._today_str()))
+        for mode in ("day", "all"):
+            text, rows = bot.ranking_view(-100, mode)
+            self.assertIn("Blue", text)
+            self.assertNotIn("Red", text)
+            self.assertEqual(len(rows[0]), 3)
+        self.assertIn("Messages · 1", bot.my_stats(4))
+
     def test_all_help_topics_fit(self):
         commands = set()
         for page, (_, lines) in bot.HELP_PAGES.items():
