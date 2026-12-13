@@ -5,11 +5,13 @@ import re
 import tempfile
 import json
 import time
+import random
 import unicodedata
 import hashlib
 import sys
 from pathlib import Path
-from telethon import Button, TelegramClient, events
+from telethon import TelegramClient, events
+from aviku_ui import Button, lettering
 from telethon.sessions import StringSession
 
 TITLE = "🎧  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  ✦"
@@ -140,6 +142,27 @@ async def soundcloud(query):
     raise PlayerNotice("No matching full track available on SoundCloud. Try the artist and title.")
 
 
+def clock(seconds):
+    mins, secs = divmod(max(0, int(seconds)), 60)
+    return f"{mins}:{secs:02d}"
+
+
+def duration(path):
+    # FFmpeg writes Ogg Opus. Its final granule counts samples at 48 kHz.
+    if not isinstance(path, Path):
+        return 0
+    try:
+        with path.open("rb") as fp:
+            fp.seek(max(0, path.stat().st_size - 65536))
+            tail = fp.read()
+        pos = tail.rfind(b"OggS")
+        if pos >= 0:
+            return round(int.from_bytes(tail[pos+6:pos+14], "little") / 48000)
+    except OSError:
+        pass
+    return 0
+
+
 class Player:
     def __init__(self):
         self.calls = self.user = None
@@ -150,6 +173,10 @@ class Player:
         self.folder = None
         self.searching = False
         self.generation = 0
+        self.loop = False
+        self.started = self.paused_at = 0
+        self.details = {}
+        self.refresh = None
         self.retry_youtube = 0
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
 
@@ -195,7 +222,7 @@ class Player:
                 async with self.lock:
                     if self.tracks and self.tracks[0] is first:
                         try:
-                            await self.advance(update.chat_id)
+                            await self.advance(update.chat_id, natural=True)
                         except Exception:
                             await self.clear(update.chat_id)
             await calls.start()
@@ -206,17 +233,48 @@ class Player:
             if self.user:
                 await self.user.disconnect()
 
-    def panel(self, chat):
-        if str(chat) != self.chat or not self.calls:
-            return TITLE + "\n\n" + GUIDE + "\n\nPlayer offline in this chat.", None
-        if not self.tracks:
-            return TITLE + "\n\n" + GUIDE + "\n\nReady · Queue empty", None
-        state = "Paused" if self.paused else "Now playing"
-        lines = [TITLE, "", state + "  •  " + self.tracks[0][0]]
-        lines.extend(f"{i}. {name}" for i, (name, _) in enumerate(self.tracks[1:], 1))
-        switch = ("▶ Resume", b"vc:resume") if self.paused else ("⏸ Pause", b"vc:pause")
-        return "\n".join(lines), [[Button.inline(*switch), Button.inline("⏭ Skip", b"vc:skip")],
-                                  [Button.inline("♫ Queue", b"vc:queue"), Button.inline("⏹ End", b"vc:end")]]
+    def panel(self, chat, queue=False):
+        close = [Button.inline("Close", b"vc:close")]
+        if str(chat) != self.chat or not self.calls or not self.tracks:
+            status = "Player offline in this chat." if str(chat) != self.chat or not self.calls else "Ready · Queue empty"
+            return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], close]
+        name, path = self.tracks[0]
+        total, source, requester = self.details.get(path, (0, "Telegram", "Member"))
+        count = len(self.tracks) - 1
+        if queue:
+            lines = ["🎶  " + lettering("Play Queue"), "", "▶  " + name]
+            lines.extend(f"{i}. {title}" for i, (title, _) in enumerate(self.tracks[1:], 1))
+            if not count:
+                lines.append("No upcoming songs. Use /play to add one.")
+            return "\n".join(lines), [[Button.inline("Now Playing", b"vc:panel")], close]
+        elapsed = max(0, int((self.paused_at if self.paused else time.monotonic()) - self.started))
+        elapsed = min(total, elapsed) if total else elapsed
+        filled = min(10, int(10 * elapsed / total)) if total else 0
+        bar = "■" * filled + "◉" + "□" * (10 - filled)
+        status = "Paused" if self.paused else "Playing"
+        loop = "on" if self.loop else "off"
+        text = (f"🎧  {lettering('Now Playing')}\n\n🎶 Stream Details\n"
+                f"• Track: {name}\n• Progress: {clock(elapsed)} {bar} {clock(total) if total else '—'}\n"
+                f"• Status: {status} · Loop: {loop} · Queue: {count}\n"
+                f"• Source: {source}\n• Requested by: {requester}")
+        toggle = ("Resume", b"vc:resume") if self.paused else ("Pause", b"vc:pause")
+        return text, [[Button.inline(*toggle), Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end")],
+                      [Button.inline("Loop: " + loop, b"vc:loop"), Button.inline("Shuffle", b"vc:shuffle"),
+                       Button.inline(f"Queue ({count})", b"vc:queue")], close]
+
+    async def update_panel(self, bot, chat, mid):
+        from telethon.errors import MessageNotModifiedError
+        while True:
+            await asyncio.sleep(12)
+            text, keys = self.panel(chat)
+            try:
+                await bot.edit_message(chat, mid, text, buttons=keys, parse_mode=None)
+            except MessageNotModifiedError:
+                pass
+            except Exception:
+                return
+            if not self.tracks:
+                return
 
     async def prepare(self, msg):
         if not msg or not (msg.audio or msg.voice):
@@ -255,6 +313,7 @@ class Player:
         stream = MediaStream(self.tracks[0][1], video_flags=MediaStream.Flags.IGNORE)
         await self.calls.play(chat, stream, config=GroupCallConfig(auto_start=False))
         self.paused = False
+        self.started = time.monotonic()
 
     async def clear(self, chat):
         try:
@@ -262,15 +321,20 @@ class Player:
         except Exception as exc:
             print("Voice leave:", type(exc).__name__)
         self.tracks.clear()
+        self.loop = False
+        self.details.clear()
         self.paused = False
         if self.folder:
             self.folder.cleanup()
             self.folder = None
 
-    async def advance(self, chat):
+    async def advance(self, chat, natural=False):
+        if natural and self.loop:
+            return await self.play(chat)
         if len(self.tracks) == 1:
             return await self.clear(chat)
         _, old = self.tracks.pop(0)
+        self.details.pop(old, None)
         await self.play(chat)
         old.unlink(missing_ok=True)
 
@@ -319,7 +383,14 @@ class Player:
                 if len(self.tracks) >= 8:
                     raise PlayerNotice("Queue full. Skip a track first.")
                 track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
-                self.tracks.append(track)
+                name, path = track
+                source = "YouTube" if found else "Telegram"
+                if found and name.startswith(("SoundCloud · ", "Saved · ")):
+                    source, name = name.split(" · ", 1)
+                sender = await event.get_sender() if hasattr(event, "get_sender") else None
+                requester = " ".join((getattr(sender, "first_name", None) or "Member").split())[:32]
+                self.details[path] = (duration(path), source, requester)
+                self.tracks.append((name, path))
                 if len(self.tracks) == 1:
                     try:
                         await self.play(chat)
@@ -336,11 +407,23 @@ class Player:
                 except Exception:
                     await self.clear(chat)
                     raise
+            elif action == "loop":
+                self.loop = not self.loop
+            elif action == "shuffle":
+                remaining = self.tracks[1:]
+                if len(remaining) < 2:
+                    raise PlayerNotice("Add at least two upcoming tracks to shuffle.")
+                random.shuffle(remaining)
+                if remaining == self.tracks[1:]:
+                    remaining.append(remaining.pop(0))
+                self.tracks[1:] = remaining
             elif action == "pause" and not self.paused:
                 await self.calls.pause(chat)
+                self.paused_at = time.monotonic()
                 self.paused = True
             elif action == "resume" and self.paused:
                 await self.calls.resume(chat)
+                self.started += time.monotonic() - self.paused_at
                 self.paused = False
 
 
@@ -375,7 +458,12 @@ def register(bot, command, is_admin, api_id, api_hash):
             if button:
                 return await event.answer(text, alert=True)
             return await event.reply(text, parse_mode=None)
-        if action not in ("music", "queue"):
+        if action == "close":
+            if chat < 0 and not await is_admin(chat, event.sender_id):
+                return await notice("Only admins can close this panel.")
+            await event.answer("Panel closed")
+            return await event.delete()
+        if action not in ("music", "queue", "panel"):
             if str(chat) != player.chat or not player.calls:
                 return await notice("Voice player offline here. See /music.")
             if not await is_admin(chat, event.sender_id):
@@ -387,21 +475,28 @@ def register(bot, command, is_admin, api_id, api_hash):
             except Exception as exc:
                 print("Voice playback:", type(exc).__name__)
                 return await notice("Playback failed. Check the voice chat and the player's speaking permissions.")
-        text, buttons = player.panel(chat)
+        text, buttons = player.panel(chat, queue=action == "queue")
         if button:
             await event.answer()
             from telethon.errors import MessageNotModifiedError
             try:
-                return await event.edit(text, buttons=buttons, parse_mode=None)
+                await event.edit(text, buttons=buttons, parse_mode=None)
             except MessageNotModifiedError:
-                return
-        await event.reply(text, buttons=buttons, parse_mode=None)
+                pass
+            mid = event.message_id
+        else:
+            mid = (await event.reply(text, buttons=buttons, parse_mode=None)).id
+        if str(chat) == player.chat and (action != "queue" or button):
+            if player.refresh:
+                player.refresh.cancel()
+            if action != "queue" and player.tracks:
+                player.refresh = asyncio.create_task(player.update_panel(bot, chat, mid))
 
-    @bot.on(command(pattern=r"^/(music|queue|play|pause|resume|skip|end)(?:@\w+)?(?:\s+.*)?$"))
+    @bot.on(command(pattern=r"^/(music|queue|play|pause|resume|skip|end|loop|shuffle)(?:@\w+)?(?:\s+.*)?$"))
     async def music_command(event):
         await handle(event, event.pattern_match.group(1).lower())
 
-    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music)$")))
+    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music|loop|shuffle|panel|close)$")))
     async def music_button(event):
         action = event.data.decode().split(":")[1]
         if action == "music":
