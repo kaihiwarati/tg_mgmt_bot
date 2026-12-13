@@ -31,7 +31,7 @@ from telethon.tl.functions.messages import EditChatDefaultBannedRightsRequest
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BOT_NAME = os.getenv("BOT_NAME", "Guardian")
+BOT_NAME = os.getenv("BOT_NAME", "Aviku")
 SUPERADMINS = {int(x) for x in os.getenv("SUPERADMINS", "").split(",") if x.strip().isdigit()}
 LOG_CHANNEL = os.getenv("LOG_CHANNEL", "").strip()
 LOG_CHANNEL_ID = int(LOG_CHANNEL) if LOG_CHANNEL.lstrip("-").isdigit() else None
@@ -1145,15 +1145,23 @@ def help_page_text(page: int) -> str:
 
 
 def topic_buttons(pages):
-    buttons = [Button.inline(HELP_PAGES[p][0], f"help:{p}".encode()) for p in pages]
+    buttons = [Button.inline(label(HELP_PAGES[p][0]), f"help:{p}".encode()) for p in pages]
     return [buttons[i:i+2] for i in range(0, len(buttons), 2)]
 
 
-def directory():
+SECTIONS = ((2, 3, 4, 5, 6, 7, 8, 14), (1, 9, 10, 11, 12, 13))
+
+
+def directory(section=0):
+    title = ("Group tools", "Play & Connect")[section]
+    other = ("Play & Connect ›", "‹ Group tools")[section]
     return (
-        "📚 **Command guide**\n\nChoose a topic or search with `/help mute`.\n"
-        "Group admins can check settings with /dashboard.",
-        topic_buttons(HELP_PAGES) + [[Button.inline("⌂ Home", b"start_back")]],
+        f"📚 **Command Directory**  ·  {section+1}/2\n{RULE}\n"
+        f"**{title}**\nSelect a module or search with `/help mute`.",
+        topic_buttons(SECTIONS[section]) + [
+            [tap(other, f"dir:{1-section}")],
+            [Button.inline("⌂ Home", b"start_back"), tap("✕ Close", "close")],
+        ],
     )
 
 
@@ -1188,36 +1196,120 @@ def help_page_buttons(page: int):
     }
     return ([actions[page]] if page in actions else []) + [
         [Button.inline("‹ Prev", f"help:{page-1}".encode()),
-         Button.inline("All topics", b"topics"),
+         tap("‹ Directory", f"dir:{int(page in SECTIONS[1])}"),
          Button.inline("Next ›", f"help:{page+1}".encode())],
         [Button.inline("⌂ Home", b"start_back")],
     ]
 
 
-def start_hero(name: str) -> str:
-    return (
-        f"👋 **Welcome to {BOT_NAME}, {name}!**\n\n"
-        "Play a round, check your progress or manage this group.\n"
-        "Your personal stats open privately.\n\n"
-        "Use /menu anytime or search with `/help mute`."
-    )
+BOT_USERNAME = "Avikuxbot"
+REPOSITORY = "https://github.com/kaihiwarati/tg_mgmt_bot"
+RULE = "━━━━━━━━━━━━━━"
 
 
-def tap(label, action):
-    return Button.inline(label, ("ui:" + action).encode())
+def label(text):
+    # Keep commands and body copy in ordinary text for search and accessibility.
+    return "".join(chr(0x1D468 + ord(c) - 65) if "A" <= c <= "Z"
+                   else chr(0x1D482 + ord(c) - 97) if "a" <= c <= "z"
+                   else c for c in text)
+
+
+def start_hero(name, chat):
+    name = " ".join((name or "friend").split())[:32].translate(
+        str.maketrans("", "", "*_[]()" + chr(96)))
+    if chat > 0:
+        metrics = (f"✦  **Bot status**  ·  {humanize_uptime(time.time()-START_TIME)} online\n"
+                   f"     {len(HELP_PAGES)} modules  ·  /help to search")
+        intro = "I’m your group assistant. Set up moderation, start a game or see where you rank."
+    else:
+        users, messages = cur.execute(
+            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=?",
+            (chat,)).fetchone()
+        active = cur.execute(
+            "SELECT COUNT(*) FROM streaks WHERE chat_id=? AND last_counted=? AND today_count>0",
+            (chat, _today_str())).fetchone()[0]
+        metrics = (f"⚡ **Group pulse**  ·  {active} active today\n"
+                   f"     Members tracked · {users:,}  |  Messages · {messages:,}")
+        intro = "Check today’s standings, start a game or open group controls."
+    return (f"🌙 **{BOT_NAME}**  ✦  {label('Home')}\n{RULE}\n"
+            f"Hey **{name}** ♡\n{intro}\n\n{metrics}\n{RULE}\n"
+            "💡 Try /help mute to find a command.")
+
+
+def tap(text, action):
+    return Button.inline(text, ("ui:" + action).encode())
 
 
 def home_row():
     return [Button.inline("⌂ Home", b"start_back"), Button.inline("📚 Commands", b"topics")]
 
 
-def start_buttons():
-    return [
-        [tap("🎮 Play", "games"), tap("🏆 Leaderboard", "board")],
-        [tap("👤 My profile", "profile"), tap("🔥 My streak", "streak")],
-        [tap("🛡 Group settings", "admin"), Button.inline("🆔 My ID", b"myid")],
-        [Button.inline("📚 All commands", b"topics")],
+def add_button():
+    return Button.url("＋  " + label("Add Aviku to a group"), f"https://t.me/{BOT_USERNAME}?startgroup=true")
+
+
+def start_buttons(private=True):
+    rows = [
+        [Button.inline("📚 " + label("Help & Commands"), b"topics"), tap("🎮 " + label("Play"), "games")],
+        [tap("👤 My Profile", "profile"), tap("🏆 Rankings", "board")],
     ]
+    if private:
+        return [[add_button()]] + rows + [
+            [tap("📊 My Stats", "mine"), tap("⚙️ Setup", "setup")],
+            [tap("💡 About", "about"), Button.url("⌘ Source", REPOSITORY)],
+        ]
+    return [[tap("⚡ " + label("Group Settings"), "admin")]] + rows + [
+        [tap("🔥 My Streak", "streak"), Button.inline("🆔 My ID", b"myid")],
+    ]
+
+
+def my_stats(uid):
+    groups, messages = cur.execute(
+        "SELECT COUNT(*),COALESCE(SUM(total_messages),0) FROM user_stats WHERE user_id=? AND chat_id<0",
+        (uid,)).fetchone()
+    best, today = cur.execute("""
+        SELECT COALESCE(MAX(longest),0),
+               COALESCE(SUM(CASE WHEN last_counted=? THEN today_count ELSE 0 END),0)
+        FROM streaks WHERE user_id=? AND chat_id<0
+    """, (_today_str(), uid)).fetchone()
+    return (f"📊 **My Stats**  ·  All my groups\n{RULE}\n"
+            f"💬 Messages · {messages:,}   |   Groups · {groups}\n"
+            f"⚡ {today:,} today  ·  🔥 Best streak {best} days\n\n"
+            "Open /menu in a group to see its leaderboard.")
+
+
+def ranking_view(chat, mode):
+    if chat > 0:
+        return ("🏆 **Group rankings**\n\nOpen /menu in your group and tap Rankings. "
+                "Each group has its own scores.", [[tap("📊 My Stats", "mine")], home_row()])
+    if mode == "board":
+        text = leaderboard(chat)
+    else:
+        if mode == "day":
+            rows = cur.execute("""
+                SELECT name, today_count FROM streaks
+                WHERE chat_id=? AND last_counted=? AND today_count>0
+                ORDER BY today_count DESC, user_id LIMIT 8
+            """, (chat, _today_str())).fetchall()
+        else:
+            rows = cur.execute("""
+                SELECT s.name, u.total_messages FROM user_stats u
+                LEFT JOIN streaks s ON s.chat_id=u.chat_id AND s.user_id=u.user_id
+                WHERE u.chat_id=? AND u.total_messages>0
+                ORDER BY u.total_messages DESC, u.user_id LIMIT 8
+            """, (chat,)).fetchall()
+        title = "Today · UTC" if mode == "day" else "All time"
+        lines = [f"🏆  {title}  ·  Messages", RULE]
+        for i, (name, score) in enumerate(rows):
+            medal = ("🥇", "🥈", "🥉")[i] if i < 3 else f"{i+1}."
+            clean = " ".join((name or "Member").split())[:22]
+            lines.append(f"{medal}  {clean}  ·  {score:,}")
+        if not rows:
+            lines.append("Send a message in this group to get on the board.")
+        text = "\n".join(lines)
+    tabs = [tap(("✓ " if mode == key else "") + title, key)
+            for key, title in (("day", "Today"), ("all", "All time"), ("board", "Streaks"))]
+    return text, [tabs, [tap("🔥 My streak", "streak"), tap("🎮 Play", "games")], home_row()]
 
 
 def game_buttons():
@@ -1314,6 +1406,12 @@ def apply_option(chat, action, value):
 async def cb_menu(event):
     action = event.pattern_match.group(1).decode()
     chat = event.chat_id
+    if chat > 0 and action in ("profile", "streak"):
+        sender = await event.get_sender()
+        name = getattr(sender, "first_name", None) or "Member"
+        text = my_stats(event.sender_id)
+        title = "👤 " + get_display_name(event.sender_id, name)[:28]
+        return await event.answer(title + "\n" + text.split(RULE)[1].strip(), alert=True)
     if action in ("profile", "streak"):
         sender = await event.get_sender()
         name = getattr(sender, "first_name", None) or "Member"
@@ -1324,9 +1422,30 @@ async def cb_menu(event):
         return await cmd_wyr(event)
     parse = "md"
     notice = None
-    if action == "board":
-        text, parse = leaderboard(chat), None
-        buttons = [[tap("🔥 My streak", "streak")], home_row()]
+    if action in ("board", "day", "all"):
+        text, buttons = ranking_view(chat, action)
+        if chat < 0:
+            parse = None
+    elif action in ("dir:0", "dir:1"):
+        text, buttons = directory(int(action[-1]))
+    elif action == "close":
+        text, buttons = "🌙 **Menu closed**  ·  Open again anytime.", [[Button.inline("↻ Open menu", b"start_back")]]
+    elif action == "mine":
+        if chat < 0:
+            return await event.answer("Open My Stats in private chat.", alert=True)
+        text, buttons = my_stats(event.sender_id), [[Button.inline("🆔 My ID", b"myid")], home_row()]
+    elif action == "setup":
+        text = (f"⚙️ **Group setup**\n{RULE}\n"
+                "1. Choose a group below.\n2. Give Aviku only the permissions you need.\n"
+                "3. Open /dashboard in that group.\n\n"
+                "Pin messages for pins · Delete messages for purge · Ban users for mutes.")
+        buttons = [[add_button()], [Button.inline("🛡 Admin guide", b"help:2")], home_row()]
+    elif action == "about":
+        text = (f"🌙 **{BOT_NAME}**  ·  About\n{RULE}\n"
+                "Group moderation, conversation games and daily streaks.\n\n"
+                "Scores come from messages recorded in each group. Personal totals are private.")
+        buttons = [[Button.url("Privacy", REPOSITORY + "/blob/main/PRIVACY.md"),
+                    Button.url("Source code", REPOSITORY)], home_row()]
     elif action in ("games", "truth", "dare"):
         text = "🎮 **Game night**\n\nPick a prompt or start a poll everyone can vote in."
         if action != "games":
@@ -1357,7 +1476,7 @@ async def cb_menu(event):
 @client.on(events.NewMessage(pattern=r"^/menu(?:@\w+)?$"))
 async def cmd_menu(event):
     sender = await event.get_sender()
-    await event.reply(start_hero(getattr(sender, "first_name", None) or "friend"), buttons=start_buttons())
+    await event.reply(start_hero(getattr(sender, "first_name", None), event.chat_id), buttons=start_buttons(event.is_private))
 
 
 @client.on(events.CallbackQuery(data=b"topics"))
@@ -1377,21 +1496,21 @@ async def cmd_dashboard(event):
     await event.reply(text, buttons=buttons)
 
 
-@client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
+@client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s+true)?$"))
 async def cmd_start(event):
     sender = await event.get_sender()
     name = getattr(sender, "first_name", "friend")
     await typing(event, 0.4)
 
-    hero = start_hero(name)
+    hero = start_hero(name, event.chat_id)
     media = await pick_media("start")
     if media:
         try:
-            await event.reply(hero, file=media, buttons=start_buttons())
+            await event.reply(hero, file=media, buttons=start_buttons(event.is_private))
             return
         except Exception:
             pass
-    await event.reply(hero, buttons=start_buttons())
+    await event.reply(hero, buttons=start_buttons(event.is_private))
 
 
 @client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?(?:\s+(.+))?$"))
@@ -1419,7 +1538,7 @@ async def cb_start_back(event):
     sender = await event.get_sender()
     name = getattr(sender, "first_name", "friend")
     try:
-        await event.edit(start_hero(name), buttons=start_buttons())
+        await event.edit(start_hero(name, event.chat_id), buttons=start_buttons(event.is_private))
     except Exception:
         pass
     await event.answer()
@@ -3930,6 +4049,7 @@ async def send_startup_message():
 # ═══════════════════════════════════════════════════════════
 
 async def main():
+    global BOT_USERNAME
     # Clean up broken media references from before the msg: refactor
     try:
         cur.execute("DELETE FROM filters WHERE file_id IS NOT NULL AND file_id NOT LIKE 'msg:%'")
@@ -3947,6 +4067,7 @@ async def main():
 
     me = await client.get_me()
     print("=" * 50)
+    BOT_USERNAME = me.username or BOT_USERNAME
     print(f"✅ Logged in as {me.username or me.id} (bot={me.bot})")
     print(f"✨ {BOT_NAME} bot is running.")
     print(f"   Started at {datetime.now().isoformat(timespec='seconds')}")
