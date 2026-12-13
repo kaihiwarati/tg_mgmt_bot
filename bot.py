@@ -934,11 +934,74 @@ MOTION = {
 }
 
 
+REACTION_TITLES = {
+    "kiss": "𝑺𝒕𝒐𝒍𝒆𝒏 𝑩𝒍𝒖𝒔𝒉",
+    "hug": "𝑺𝒂𝒇𝒆 𝑷𝒍𝒂𝒄𝒆",
+    "cuddle": "𝑴𝒐𝒐𝒏𝒍𝒊𝒕 𝑵𝒂𝒑",
+    "dance": "𝑨𝒇𝒕𝒆𝒓 𝑯𝒐𝒖𝒓𝒔",
+    "kill": "𝑮𝒂𝒎𝒆 𝑶𝒗𝒆𝒓",
+}
+REACTION_BADGES = {}
+
+
+async def load_reaction_badges():
+    from telethon import functions, types
+    try:
+        pack = await asyncio.wait_for(client(functions.messages.GetStickerSetRequest(
+            types.InputStickerSetEmojiDefaultTopicIcons(), 0)), 4)
+        icons = {attr.alt: doc.id for doc in pack.documents for attr in doc.attributes
+                 if isinstance(attr, types.DocumentAttributeCustomEmoji) and attr.alt}
+        for action, choices in zip(REACTION_TITLES, [
+            ("💋", "💖", "❤️"), ("🫂", "💛", "❤️"), ("🌙", "💜", "⭐️"),
+            ("🪩", "🎵", "🎧"), ("💥", "🎮", "🔥")
+        ]):
+            for icon in (*choices, "✨", "⭐", "💎", "🔥"):
+                if icon in icons:
+                    REACTION_BADGES[action] = (icon, icons[icon])
+                    break
+    except Exception as exc:
+        log(f"[emoji fallback] {type(exc).__name__}")
+
+
 def reaction_caption(action, actor=None, target=None):
     icon, solo, shared = MOTION[action]
+    badge = REACTION_BADGES.get(action, ("✦", None))[0]
+    title = f"{icon}  {REACTION_TITLES[action]}  {badge}"
     if actor is None:
-        return f"{icon} {random.choice(solo)}\n\nReply with /{action} to someone in a group."
-    return f"{icon} {random.choice(shared).format(a=actor, b=target)}"
+        return f"{title}\n\n__{random.choice(solo)}__\n\n↳ Reply with /{action} to someone in a group."
+    line = random.choice(shared).format(a=actor, b=target)
+    lead, sep, end = line.partition(". ") if ". " not in actor + target and "K.O." not in line else (line, "", "")
+    return f"{title}\n\n{lead}" + (f".\n__{end}__" if sep else "")
+
+
+def styled_parse(text):
+    from telethon.extensions import markdown
+    from telethon import types
+    plain, entities = markdown.parse(text)
+    header = plain.split("\n", 1)[0]
+    units = lambda value: len(value.encode("utf-16-le")) // 2
+    for action, (icon, doc_id) in REACTION_BADGES.items():
+        if REACTION_TITLES[action] in header and header.endswith(icon):
+            entities.insert(0, types.MessageEntityCustomEmoji(
+                units(header[:-len(icon)]), units(icon), doc_id))
+            break
+    for entity in list(entities):
+        if isinstance(entity, types.MessageEntityTextUrl) and entity.url.startswith("tg://user?id="):
+            entities.append(types.MessageEntityBold(entity.offset, entity.length))
+    return plain, sorted(entities, key=lambda e: (e.offset, -e.length))
+
+
+async def styled_send(send, *args, **kwargs):
+    from telethon.errors import RPCError
+    caption = kwargs.get("caption") or args[0]
+    if not isinstance(caption, str) or not any(t in caption for t in REACTION_TITLES.values()):
+        return await send(*args, **kwargs)
+    try:
+        return await send(*args, parse_mode=styled_parse, **kwargs)
+    except RPCError as exc:
+        if not any(word in str(exc).upper() for word in ("EMOJI", "PREMIUM", "ENTITY", "DOCUMENT_INVALID")):
+            raise
+        return await send(*args, **kwargs)
 
 
 def reaction_buttons():
@@ -949,7 +1012,7 @@ def reaction_buttons():
 async def preview(event, action):
     caption = reaction_caption(action)
     if not await send_media_reply(event, action, caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 @client.on(command(pattern=r"^/reactions(?:@\w+)?$"))
@@ -978,7 +1041,7 @@ async def send_media_reply(event, category: str, caption: str = "") -> bool:
     if not media:
         return False
     try:
-        await event.reply(caption or None, file=media, supports_streaming=media.endswith(".mp4"))
+        await styled_send(event.reply, caption or None, file=media, supports_streaming=media.endswith(".mp4"))
         return True
     except Exception as exc:
         log(f"[reaction {category}] {type(exc).__name__}")
@@ -3068,7 +3131,7 @@ async def cb_permission(event):
     media = await pick_media(action)
     if media:
         try:
-            await client.send_file(event.chat_id, media, caption=caption,
+            await styled_send(client.send_file, event.chat_id, media, caption=caption,
                                    supports_streaming=media.endswith(".mp4"))
         except Exception as exc:
             log(f"[accepted reaction] {type(exc).__name__}")
@@ -3078,7 +3141,7 @@ async def cb_permission(event):
             except Exception:
                 await event.edit("💗 Request accepted.", buttons=None)
             return
-    await event.edit(caption, buttons=None)
+    await styled_send(event.edit, caption, buttons=None)
 
 
 @client.on(events.CallbackQuery(data=re.compile(rb"^fam:(\w+):(yes|no):(\d+):(\d+)$")))
@@ -3255,7 +3318,7 @@ async def cmd_direct_custom(event):
         caption = f"{icon} **{sender.first_name}** {no_target_verb} {icon}"
 
     if not await send_media_reply(event, action, caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -3290,7 +3353,7 @@ async def cmd_self_fun(event):
         caption = f"✨ {mention(sender.id, sender.first_name)} {verb} ✨"
 
     if not await send_media_reply(event, action, caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -3361,7 +3424,7 @@ async def cmd_nekos_fun(event):
         caption = f"✨ **{sender.first_name}** {verb} ✨"
 
     if not await send_media_reply(event, action, caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -4235,6 +4298,7 @@ async def main():
         await client.start()
 
     me = await client.get_me()
+    await load_reaction_badges()
     print("=" * 50)
     BOT_ID = me.id
     BOT_USERNAME = me.username or BOT_USERNAME
