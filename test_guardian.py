@@ -29,7 +29,10 @@ bot = load_bot()
 class BotTests(unittest.IsolatedAsyncioTestCase):
     def test_menu(self):
         _, rows = bot.find_commands("")
-        self.assertEqual(len(bot.HELP_PAGES), sum(map(len, rows[:-1])))
+        self.assertEqual(rows, bot.directory(0)[1])
+        topics = [b.data for page in (0, 1) for row in bot.directory(page)[1]
+                  for b in row if b.data.startswith(b"help:")]
+        self.assertCountEqual(topics, [f"help:{p}".encode() for p in bot.HELP_PAGES])
         for page in bot.HELP_PAGES:
             self.assertLess(len(bot.help_page_text(page).encode("utf-16-le")), 2048)
             self.assertTrue(bot.help_page_buttons(page))
