@@ -3,18 +3,51 @@ import asyncio
 import os
 import re
 import tempfile
+import sys
 from pathlib import Path
 from telethon import Button, TelegramClient, events
 from telethon.sessions import StringSession
 
 TITLE = "🎧  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  ✦"
-GUIDE = ("Start a group voice chat. Reply to a Telegram audio file or voice note "
+GUIDE = ("Start a group voice chat. Try /play song name for YouTube, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /end\n"
          "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
 
 class PlayerNotice(Exception):
     pass
+
+
+async def youtube(query):
+    """Only allow YouTube searches, never a caller-supplied URL or downloader option."""
+    query = " ".join(query.split())
+    if not query or len(query) > 150 or "://" in query or "\0" in query:
+        raise PlayerNotice("Use /play followed by a song name and artist (up to 150 characters).")
+    with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
+        output = Path(tmp) / "track"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+            "--quiet", "--no-warnings", "--no-progress", "--no-cache-dir",
+            "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1",
+            "--max-filesize", "20000000", "--match-filter", "duration > 0 & duration <= 900 & !is_live",
+            "-f", "bestaudio[protocol=https][ext=webm]/bestaudio[protocol=https][ext=m4a]",
+            "--no-simulate", "--print", "after_move:%(title)s", "--encoding", "utf-8",
+            "--fixup", "never", "-o", str(output), "--", "ytsearch1:" + query,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k.upper() in
+                 {"PATH", "HOME", "LANG", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "USERPROFILE",
+                  "LOCALAPPDATA", "APPDATA", "PYTHONPATH", "PATHEXT", "WINDIR"}})
+        try:
+            result, _ = await asyncio.wait_for(proc.communicate(), 75)
+        except asyncio.TimeoutError:
+            raise PlayerNotice("YouTube timed out. Try again or reply to an audio upload with /play.")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
+            raise PlayerNotice("No playable YouTube result. Try the artist and song title, or upload audio under 15 minutes and 20 MB.")
+        return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip() or query
 
 
 class Player:
@@ -25,6 +58,8 @@ class Player:
         self.tracks = []
         self.paused = False
         self.folder = None
+        self.searching = False
+        self.generation = 0
 
     async def connect(self, api_id, api_hash):
         key = os.environ.get("MUSIC_SESSION", "").strip()
@@ -78,10 +113,13 @@ class Player:
         f = msg.file
         if not 0 < (f.size or 0) <= 20_000_000 or not 0 < (f.duration or 0) <= 900:
             raise PlayerNotice("Choose audio up to 20 MB and 15 minutes.")
+        data = await asyncio.wait_for(msg.download_media(file=bytes), 90)
+        return await self.encode(data, f.title or f.name or "Voice note")
+
+    async def encode(self, data, title):
         if not self.folder:
             self.folder = tempfile.TemporaryDirectory(prefix="aviku-")
         path = Path(self.folder.name) / (os.urandom(12).hex() + ".ogg")
-        data = await asyncio.wait_for(msg.download_media(file=bytes), 90)
         # Only decode audio containers from stdin. Never open user URLs or playlists.
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "pipe",
@@ -98,7 +136,7 @@ class Player:
                 path.unlink(missing_ok=True)
         if proc.returncode or not path.stat().st_size:
             raise PlayerNotice("Could not decode that track. Try MP3 or a voice note.")
-        title = " ".join((f.title or f.name or "Voice note").split())[:65]
+        title = " ".join(title.split())[:65]
         return title, path
 
     async def play(self, chat):
@@ -126,11 +164,33 @@ class Player:
         old.unlink(missing_ok=True)
 
     async def control(self, chat, action, event):
-        async with self.lock:
-            if action == "play":
+        found = None
+        if action == "end":
+            self.generation += 1
+            if not self.tracks and self.searching:
+                return
+        if action == "play":
+            words = (getattr(event, "raw_text", "") or "").split(maxsplit=1)
+            if self.searching:
+                raise PlayerNotice("A YouTube search is already in progress.")
+            if len(words) == 2:
                 if len(self.tracks) >= 8:
                     raise PlayerNotice("Queue full. Skip a track first.")
-                self.tracks.append(await self.prepare(await event.get_reply_message()))
+                generation = self.generation
+                self.searching = True
+                try:
+                    await event.reply("🔎  Searching YouTube…", parse_mode=None)
+                    found = await youtube(words[1])
+                finally:
+                    self.searching = False
+        async with self.lock:
+            if action == "play":
+                if found and self.generation != generation:
+                    raise PlayerNotice("Search cancelled.")
+                if len(self.tracks) >= 8:
+                    raise PlayerNotice("Queue full. Skip a track first.")
+                track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
+                self.tracks.append(track)
                 if len(self.tracks) == 1:
                     try:
                         await self.play(chat)
