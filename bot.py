@@ -1202,6 +1202,7 @@ def help_page_buttons(page: int):
     ]
 
 
+BOT_ID = 0
 BOT_USERNAME = "Avikuxbot"
 REPOSITORY = "https://github.com/kaihiwarati/tg_mgmt_bot"
 RULE = "━━━━━━━━━━━━━━"
@@ -1223,11 +1224,11 @@ def start_hero(name, chat):
         intro = "I’m your group assistant. Set up moderation, start a game or see where you rank."
     else:
         users, messages = cur.execute(
-            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=?",
-            (chat,)).fetchone()
+            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=? AND user_id<>?",
+            (chat, BOT_ID)).fetchone()
         active = cur.execute(
-            "SELECT COUNT(*) FROM streaks WHERE chat_id=? AND last_counted=? AND today_count>0",
-            (chat, _today_str())).fetchone()[0]
+            "SELECT COUNT(*) FROM streaks WHERE chat_id=? AND user_id<>? AND last_counted=? AND today_count>0",
+            (chat, BOT_ID, _today_str())).fetchone()[0]
         metrics = (f"⚡ **Group pulse**  ·  {active} active today\n"
                    f"     Members tracked · {users:,}  |  Messages · {messages:,}")
         intro = "Check today’s standings, start a game or open group controls."
@@ -1288,16 +1289,16 @@ def ranking_view(chat, mode):
         if mode == "day":
             rows = cur.execute("""
                 SELECT name, today_count FROM streaks
-                WHERE chat_id=? AND last_counted=? AND today_count>0
+                WHERE chat_id=? AND user_id<>? AND last_counted=? AND today_count>0
                 ORDER BY today_count DESC, user_id LIMIT 8
-            """, (chat, _today_str())).fetchall()
+            """, (chat, BOT_ID, _today_str())).fetchall()
         else:
             rows = cur.execute("""
                 SELECT s.name, u.total_messages FROM user_stats u
                 LEFT JOIN streaks s ON s.chat_id=u.chat_id AND s.user_id=u.user_id
-                WHERE u.chat_id=? AND u.total_messages>0
+                WHERE u.chat_id=? AND u.user_id<>? AND u.total_messages>0
                 ORDER BY u.total_messages DESC, u.user_id LIMIT 8
-            """, (chat,)).fetchall()
+            """, (chat, BOT_ID)).fetchall()
         title = "Today · UTC" if mode == "day" else "All time"
         lines = [f"🏆  {title}  ·  Messages", RULE]
         for i, (name, score) in enumerate(rows):
@@ -1339,9 +1340,9 @@ def progress_card(chat, uid, name, profile):
 
 def leaderboard(chat):
     rows = cur.execute("""
-        SELECT name, current FROM streaks WHERE chat_id=? AND current>0
+        SELECT name, current FROM streaks WHERE chat_id=? AND user_id<>? AND current>0
         AND last_streak_day IN (?, ?) ORDER BY current DESC, longest DESC, user_id LIMIT 8
-    """, (chat, _today_str(), _yesterday_str())).fetchall()
+    """, (chat, BOT_ID, _today_str(), _yesterday_str())).fetchall()
     lines = ["🏆  Active streaks", ""]
     for i, row in enumerate(rows):
         medal = ("🥇", "🥈", "🥉")[i] if i < 3 else f"{i+1}."
@@ -1382,8 +1383,8 @@ def admin_view(chat, action):
     back = [tap("‹ Group settings", "admin")]
     if action == "activity":
         users, messages = cur.execute(
-            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=?",
-            (chat,)).fetchone()
+            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=? AND user_id<>?",
+            (chat, BOT_ID)).fetchone()
         return f"📊 **Group activity**\n\n{users} tracked members · {messages} messages", [back]
     key, title, hint, values = OPTIONS[action]
     choices = [tap(value.title(), f"set:{action}:{value}") for value in values]
@@ -3907,6 +3908,8 @@ async def message_handler(event):
     # ── Streak update ──
     try:
         sender = await event.get_sender()
+        if event.sender_id == BOT_ID or getattr(sender, "bot", False):
+            return
         sname = getattr(sender, "first_name", "user")
         increment_messages(event.chat_id, event.sender_id) # Increment total message count
         milestone = await update_streak(event.chat_id, event.sender_id, sname)
@@ -4049,7 +4052,7 @@ async def send_startup_message():
 # ═══════════════════════════════════════════════════════════
 
 async def main():
-    global BOT_USERNAME
+    global BOT_USERNAME, BOT_ID
     # Clean up broken media references from before the msg: refactor
     try:
         cur.execute("DELETE FROM filters WHERE file_id IS NOT NULL AND file_id NOT LIKE 'msg:%'")
@@ -4067,6 +4070,7 @@ async def main():
 
     me = await client.get_me()
     print("=" * 50)
+    BOT_ID = me.id
     BOT_USERNAME = me.username or BOT_USERNAME
     print(f"✅ Logged in as {me.username or me.id} (bot={me.bot})")
     print(f"✨ {BOT_NAME} bot is running.")
