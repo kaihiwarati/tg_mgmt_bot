@@ -1204,6 +1204,9 @@ HELP_PAGES = {
         "/afk [reason] — Set AFK",
     ]),
     11: ("🎮 Games", [
+        "/music — Voice chat player",
+        "/play — Reply to audio",
+        "/queue /pause /resume /skip /end",
         "/games — Open the arcade",
         "/math — Quick Math",
         "/scramble — Word Scramble",
@@ -1384,6 +1387,7 @@ def start_buttons(private=True):
     rows = [
         [Button.inline("📚 " + label("Help & Commands"), b"topics"), tap("🎮 " + label("Play"), "games")],
         [tap("👤 My Profile", "profile"), tap("🏆 Rankings", "board")],
+        [Button.inline("🎧 Voice Chat Music", b"vc:music")],
         [tap("🎬 Reactions", "reactions"), tap("🏅 Game scores", "scores")],
     ]
     if private:
@@ -4273,6 +4277,10 @@ async def send_startup_message():
 # ENTRYPOINT
 # ═══════════════════════════════════════════════════════════
 
+from voice_player import register as register_music
+start_music = register_music(client, command, is_admin, API_ID, API_HASH)
+
+
 async def main():
     global BOT_USERNAME, BOT_ID
     # Clean up broken media references from before the msg: refactor
@@ -4301,6 +4309,7 @@ async def main():
     print(f"   DEBUG mode: {DEBUG}")
     print("=" * 50)
 
+    music_task = asyncio.create_task(start_music())
     await send_startup_message()
     await client.run_until_disconnected()
 
