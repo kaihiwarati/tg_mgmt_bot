@@ -3,6 +3,7 @@ import asyncio
 import os
 import re
 import tempfile
+import hashlib
 import sys
 from pathlib import Path
 from telethon import Button, TelegramClient, events
@@ -67,7 +68,7 @@ async def youtube(query):
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
             reason = youtube_error(errors)
             print("YouTube:", reason, "exit", proc.returncode)
-            raise PlayerNotice(reason + ". Try another title or reply to uploaded audio with /play.")
+            raise PlayerNotice(reason + ". Try another title or DM me audio captioned /saveaudio song name.")
         return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip() or query
 
 
@@ -81,6 +82,26 @@ class Player:
         self.folder = None
         self.searching = False
         self.generation = 0
+        self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
+
+    def saved_path(self, name):
+        key = " ".join(name.casefold().split())
+        return self.library / (hashlib.sha256(key.encode()).hexdigest() + ".ogg")
+
+    async def save(self, msg, name):
+        async with self.lock:
+            path = self.saved_path(name)
+            self.library.mkdir(parents=True, exist_ok=True)
+            if not path.exists() and len(list(self.library.glob("*.ogg"))) >= 8:
+                raise PlayerNotice("Eight saved songs already. Use /forgetaudio title first.")
+            _, audio = await self.prepare(msg)
+            tmp = path.with_suffix(".tmp")
+            try:
+                await asyncio.to_thread(tmp.write_bytes, audio.read_bytes())
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+                audio.unlink(missing_ok=True)
 
     async def connect(self, api_id, api_hash):
         key = os.environ.get("MUSIC_SESSION", "").strip()
@@ -200,8 +221,12 @@ class Player:
                 generation = self.generation
                 self.searching = True
                 try:
-                    await event.reply("🔎  Searching YouTube…", parse_mode=None)
-                    found = await youtube(words[1])
+                    saved = self.saved_path(words[1])
+                    if saved.is_file():
+                        found = (saved.read_bytes(), "Saved · " + " ".join(words[1].split()).title())
+                    else:
+                        await event.reply("🔎  Searching YouTube…", parse_mode=None)
+                        found = await youtube(words[1])
                 finally:
                     self.searching = False
         async with self.lock:
@@ -238,6 +263,28 @@ class Player:
 
 def register(bot, command, is_admin, api_id, api_hash):
     player = Player()
+
+    @bot.on(command(pattern=r"^/(saveaudio|forgetaudio)(?:@\w+)?(?:\s+(.+))?$"))
+    async def library_command(event):
+        if not event.is_private or not re.fullmatch(r"-[0-9]+", player.chat):
+            return await event.reply("Use the private bot chat for saved audio.")
+        if not await is_admin(int(player.chat), event.sender_id):
+            return await event.reply("Music group admins only.")
+        name = (event.pattern_match.group(2) or "").strip()
+        if not 1 <= len(name) <= 120:
+            return await event.reply("Caption an audio file with /saveaudio song name.")
+        if event.pattern_match.group(1).lower() == "forgetaudio":
+            async with player.lock:
+                player.saved_path(name).unlink(missing_ok=True)
+            return await event.reply("Removed from saved music.")
+        try:
+            await player.save(event.message, name)
+        except PlayerNotice as exc:
+            return await event.reply(str(exc))
+        except Exception as exc:
+            print("Audio library:", type(exc).__name__)
+            return await event.reply("Could not save this track. Try an MP3.")
+        await event.reply("Saved for the music group. Use /play " + name, parse_mode=None)
 
     async def handle(event, action, button=False):
         chat = event.chat_id
