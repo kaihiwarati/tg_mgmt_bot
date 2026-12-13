@@ -78,3 +78,19 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
             await bot.cb_permission(e)
             client.send_file.assert_awaited_once()
             self.assertEqual(client.send_file.call_args.args[0], -200)
+
+
+    async def test_styled_captions(self):
+        from telethon import types
+        from telethon.errors import RPCError
+        with patch.dict(bot.REACTION_BADGES, {"hug": ("💎", 123)}):
+            caption = bot.reaction_caption("hug", bot.mention(11, "Kai"), bot.mention(22, "Sky"))
+            text, entities = bot.styled_parse(caption)
+            badge = entities[0]
+            self.assertEqual(text.encode("utf-16-le")[badge.offset*2:(badge.offset+badge.length)*2].decode("utf-16-le"), "💎")
+            self.assertEqual(sum(isinstance(e, types.MessageEntityBold) for e in entities), 2)
+            self.assertEqual(sum(isinstance(e, types.MessageEntityTextUrl) for e in entities), 2)
+            send = AsyncMock(side_effect=[RPCError(None, "PREMIUM_REQUIRED"), True])
+            await bot.styled_send(send, caption)
+            self.assertEqual(send.await_count, 2)
+            self.assertNotIn("parse_mode", send.call_args.kwargs)
