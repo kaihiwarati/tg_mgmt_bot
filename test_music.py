@@ -86,3 +86,20 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         from voice_player import youtube
         with self.assertRaises(PlayerNotice):
             await youtube("https://example.org/")
+
+    async def test_search_skips_unavailable_match(self):
+        from unittest.mock import patch
+        from pathlib import Path
+        from voice_player import youtube
+        async def run(*args, **kwargs):
+            self.assertEqual(args[-1], "ytsearch3:shape of you")
+            Path(args[args.index("-o")+1]).write_bytes(b"audio")
+            return NS(returncode=101, communicate=AsyncMock(return_value=(b"Ed Sheeran", b"unavailable")))
+        with patch("asyncio.create_subprocess_exec", run):
+            self.assertEqual(await youtube("shape of you"), (b"audio", "Ed Sheeran"))
+
+    async def test_youtube_errors_do_not_leak_details(self):
+        from voice_player import youtube_error
+        reason = youtube_error(b"Sign in to confirm you are not a bot. private-data")
+        self.assertIn("sign-in", reason)
+        self.assertNotIn("private-data", reason)

@@ -18,6 +18,22 @@ class PlayerNotice(Exception):
     pass
 
 
+def youtube_error(stderr):
+    error = stderr.decode("utf8", "replace").lower()
+    for keywords, reason in [
+        (("sign in", "not a bot", "confirm you", "login required"), "YouTube requires sign-in on this server"),
+        (("http error 429", "too many requests"), "YouTube is rate-limiting this server"),
+        (("http error 403", "forbidden"), "YouTube denied the audio download"),
+        (("requested format", "no video formats"), "YouTube offered no supported audio format"),
+        (("network is unreachable", "resolve", "connection refused", "timed out"), "The server could not reach YouTube"),
+        (("not available in your country",), "These matches are unavailable in the server region"),
+        (("no module named", "unsupported python"), "The YouTube player installation needs attention"),
+    ]:
+        if any(word in error for word in keywords):
+            return reason
+    return "No playable YouTube match within 15 minutes and 20 MB"
+
+
 async def youtube(query):
     """Only allow YouTube searches, never a caller-supplied URL or downloader option."""
     query = " ".join(query.split())
@@ -27,26 +43,31 @@ async def youtube(query):
         output = Path(tmp) / "track"
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
-            "--quiet", "--no-warnings", "--no-progress", "--no-cache-dir",
+            "--quiet", "--no-progress", "--no-cache-dir", "--ignore-errors",
+            "--max-downloads", "1", "--force-ipv4",
             "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1",
             "--max-filesize", "20000000", "--match-filter", "duration > 0 & duration <= 900 & !is_live",
-            "-f", "bestaudio[protocol=https][ext=webm]/bestaudio[protocol=https][ext=m4a]",
+            "-f", "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]",
             "--no-simulate", "--print", "after_move:%(title)s", "--encoding", "utf-8",
-            "--fixup", "never", "-o", str(output), "--", "ytsearch1:" + query,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            "--fixup", "never", "-o", str(output), "--", "ytsearch3:" + query,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env={k: v for k, v in os.environ.items() if k.upper() in
                  {"PATH", "HOME", "LANG", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "USERPROFILE",
                   "LOCALAPPDATA", "APPDATA", "PYTHONPATH", "PATHEXT", "WINDIR"}})
         try:
-            result, _ = await asyncio.wait_for(proc.communicate(), 75)
+            result, errors = await asyncio.wait_for(proc.communicate(), 75)
         except asyncio.TimeoutError:
             raise PlayerNotice("YouTube timed out. Try again or reply to an audio upload with /play.")
         finally:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-        if proc.returncode or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
-            raise PlayerNotice("No playable YouTube result. Try the artist and song title, or upload audio under 15 minutes and 20 MB.")
+        # yt-dlp exits 101 at --max-downloads and may return 1 after a skipped match.
+        # Only accept a completed download with an after_move title.
+        if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
+            reason = youtube_error(errors)
+            print("YouTube:", reason, "exit", proc.returncode)
+            raise PlayerNotice(reason + ". Try another title or reply to uploaded audio with /play.")
         return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip() or query
 
 
