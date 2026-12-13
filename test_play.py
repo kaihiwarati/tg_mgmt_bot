@@ -94,3 +94,28 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
             await bot.styled_send(send, caption)
             self.assertEqual(send.await_count, 2)
             self.assertNotIn("parse_mode", send.call_args.kwargs)
+
+    async def test_permission_card_lifecycle(self):
+        event = self.event()
+        event.get_sender.return_value = NS(id=11, first_name="Jay")
+        with patch.object(bot, "resolve_target", AsyncMock(return_value=(22, "Sky"))), \
+             patch.object(bot.asyncio, "create_task", side_effect=lambda coro: coro.close()):
+            await bot.request_consent(event, "hug")
+        call = event.reply.call_args
+        plain, entities = bot.styled_parse(call.args[0])
+        self.assertIn("Jay  →  Sky", plain)
+        self.assertIn("60s", plain)
+        self.assertEqual(call.kwargs["buttons"][0][0].data, b"perm:yes:11:22:hug")
+        with patch.object(bot.asyncio, "sleep", AsyncMock()), patch.object(bot, "client", AsyncMock()) as client:
+            await bot._expire_permission(7, -100)
+            self.assertNotIn((-100, 7), bot.pending_perms)
+            self.assertIn("Time ran out", client.edit_message.call_args.args[2])
+            self.assertIsNone(client.edit_message.call_args.kwargs["buttons"])
+
+    async def test_family_card_decline(self):
+        bot.pending_family[-100,7] = dict(kind="friend", requester_name="Jay", target_name="Sky",
+                                           requester_id=11, target_id=22)
+        e = self.event(b"friend", b"no", b"11", b"22")
+        await bot.cb_family(e)
+        self.assertIn("declined", e.edit.call_args.args[0])
+        self.assertIsNone(e.edit.call_args.kwargs["buttons"])
