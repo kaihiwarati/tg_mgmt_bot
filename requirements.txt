@@ -3,3 +3,5 @@ aiohttp>=3.9.5
 python-dotenv>=1.0.1
 py-tgcalls==3.0.1
 ntgcalls==3.0.7
+yt-dlp[default]==2026.12.12
+deno==2.9.9
