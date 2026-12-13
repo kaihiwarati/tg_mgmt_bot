@@ -104,7 +104,7 @@ def success(heading: str, fields: list[tuple[str, str]] | None = None, flavor: s
 
 
 def error(heading: str, msg: str = "") -> str:
-    out = f"❌ **{heading}**"
+    out = f"❌ **{heading}**" if heading != "Permission denied" else "🔐  𝑨𝒄𝒄𝒆𝒔𝒔  ✦\n**Permission denied**"
     if msg:
         out += f"\n\n  {BULLET} {msg}"
     return out
@@ -753,24 +753,10 @@ async def send_family_proposal(event, kind: str, target_id: int, target_name: st
     sender_m = mention(sender_id, sender_name)
     target_m = mention(target_id, target_name)
 
-    if kind == "marry":
-        fields = [("From", sender_m), ("To", target_m)]
-    elif kind == "adopt":
-        fields = [("Parent", sender_m), ("Child", target_m)]
-    else:
-        fields = [("From", sender_m), ("To", target_m)]
-
-    body = "\n".join(f"   {BULLET} {k}: {v}" for k, v in fields)
-
-    prompt = (
-        f"{icon}  **{title}**\n\n"
-        f"{body}\n\n"
-        f"   _{target_name}, do you accept?_"
-    )
-
-    sent = await event.reply(prompt, buttons=[
-        [Button.inline("✅ Accept", f"fam:{kind}:yes:{sender_id}:{target_id}".encode()),
-         Button.inline("❌ Decline", f"fam:{kind}:no:{sender_id}:{target_id}".encode())],
+    prompt = invite_card(icon, title, sender_m, target_m, "hug")
+    sent = await styled_send(event.reply, prompt, buttons=[
+        [Button.inline("💌 Accept", f"fam:{kind}:yes:{sender_id}:{target_id}".encode()),
+         Button.inline("✕ Decline", f"fam:{kind}:no:{sender_id}:{target_id}".encode())],
     ])
 
     pending_family[(event.chat_id, sent.id)] = {
@@ -786,14 +772,12 @@ async def send_family_proposal(event, kind: str, target_id: int, target_name: st
 
 
 async def _expire_family(msg_id: int, chat_id: int):
-    await asyncio.sleep(60)
+    await asyncio.sleep(PERMISSION_TIMEOUT)
     if (chat_id, msg_id) in pending_family:
         info_ = pending_family.pop((chat_id, msg_id))
         try:
-            await client.edit_message(
-                chat_id, msg_id,
-                f"⏱  **Request expired**\n\n   {BULLET} {info_['target_name']} didn't respond"
-            )
+            await styled_send(client.edit_message, chat_id, msg_id,
+                              closed_card(info_, expired=True), buttons=None)
         except Exception:
             pass
 
@@ -963,6 +947,35 @@ async def load_reaction_badges():
         log(f"[emoji fallback] {type(exc).__name__}")
 
 
+def script_title(title):
+    # Only decorate labels. Preserve names, commands and user text verbatim.
+    return "".join(chr(0x1D468 + ord(c) - 65) if "A" <= c <= "Z" else
+                   chr(0x1D482 + ord(c) - 97) if "a" <= c <= "z" else c for c in title)
+
+
+def caption_card(icon, title, body, theme="hug"):
+    badge = REACTION_BADGES.get(theme, ("✦", None))[0]
+    return f"{icon}  {script_title(title)}  {badge}\n\n{body}"
+
+
+def invite_card(icon, title, sender, recipient, theme):
+    return caption_card(icon, title,
+                        f"{sender}  →  {recipient}\n\n"
+                        f"__Only the recipient can answer.__\n"
+                        f"⏳  **{PERMISSION_TIMEOUT}s**  ·  Accept or decline below", theme)
+
+
+def closed_card(data, expired=False):
+    kind = data.get("action") or data["kind"]
+    title = {"marry": "Marriage", "adopt": "Adoption"}.get(kind, kind.title())
+    state = "expired" if expired else "declined"
+    note = "Time ran out." if expired else "The invitation was declined."
+    return caption_card("⏳" if expired else "💌", f"{title} request {state}",
+                        f"{mention(data['requester_id'], data['requester_name'])}  →  "
+                        f"{mention(data['target_id'], data['target_name'])}\n\n__{note}__",
+                        "cuddle")
+
+
 def reaction_caption(action, actor=None, target=None):
     icon, solo, shared = MOTION[action]
     badge = REACTION_BADGES.get(action, ("✦", None))[0]
@@ -981,7 +994,7 @@ def styled_parse(text):
     header = plain.split("\n", 1)[0]
     units = lambda value: len(value.encode("utf-16-le")) // 2
     for action, (icon, doc_id) in REACTION_BADGES.items():
-        if REACTION_TITLES[action] in header and header.endswith(icon):
+        if header.endswith("  " + icon):
             entities.insert(0, types.MessageEntityCustomEmoji(
                 units(header[:-len(icon)]), units(icon), doc_id))
             break
@@ -993,8 +1006,8 @@ def styled_parse(text):
 
 async def styled_send(send, *args, **kwargs):
     from telethon.errors import RPCError
-    caption = kwargs.get("caption") or args[0]
-    if not isinstance(caption, str) or not any(t in caption for t in REACTION_TITLES.values()):
+    caption = kwargs.get("caption") or args[-1]
+    if not isinstance(caption, str) or not re.search("[𝑨-𝒛]", caption.split("\n", 1)[0]):
         return await send(*args, **kwargs)
     try:
         return await send(*args, parse_mode=styled_parse, **kwargs)
@@ -3043,8 +3056,9 @@ async def cmd_afk(event):
         f"💤 **{sender.first_name}** is now away\n\n"
         f"  {BULLET} Reason: {reason}"
     )
+    caption = caption_card("💤", "Away", caption.removeprefix("💤 "))
     if not await send_media_reply(event, "afk", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 # ═══════════════════════════════════════════════════════════
 # CONSENT SYSTEM — hug / kiss / sex
@@ -3067,17 +3081,11 @@ async def request_consent(event, action: str):
     sender_m = mention(sender.id, sender.first_name)
     target_m = mention(uid, name)
 
-    prompt = (
-        f"💌 **{action.title()} request**  ·  {PERMISSION_TIMEOUT}s\n\n"
-        f"  {BULLET} From: {sender_m}\n"
-        f"  {BULLET} To: {target_m}\n"
-        f"  {BULLET} Action: {action}\n\n"
-        f"{target_m}, do you accept?"
-    )
-
-    sent = await event.reply(prompt, buttons=[
-        [Button.inline("✅ Accept", f"perm:yes:{sender.id}:{uid}:{action}".encode()),
-         Button.inline("❌ Decline", f"perm:no:{sender.id}:{uid}:{action}".encode())],
+    icon = MOTION[action][0] if action in MOTION else "💌"
+    prompt = invite_card(icon, f"{action.title()} Request", sender_m, target_m, action)
+    sent = await styled_send(event.reply, prompt, buttons=[
+        [Button.inline("💌 Accept", f"perm:yes:{sender.id}:{uid}:{action}".encode()),
+         Button.inline("✕ Decline", f"perm:no:{sender.id}:{uid}:{action}".encode())],
     ])
 
     pending_perms[(event.chat_id, sent.id)] = {
@@ -3097,10 +3105,8 @@ async def _expire_permission(msg_id: int, chat_id: int):
     if (chat_id, msg_id) in pending_perms:
         info_ = pending_perms.pop((chat_id, msg_id))
         try:
-            await client.edit_message(
-                chat_id, msg_id,
-                f"⏱ **Request expired**\n\n  {BULLET} {info_['target_name']} didn't respond"
-            )
+            await styled_send(client.edit_message, chat_id, msg_id,
+                              closed_card(info_, expired=True), buttons=None)
         except Exception:
             pass
 
@@ -3123,11 +3129,11 @@ async def cb_permission(event):
     pending_perms.pop(key)
     if choice == "no":
         await event.answer("Declined")
-        return await event.edit("💌 Request declined.", buttons=None)
+        return await styled_send(event.edit, closed_card(info_), buttons=None)
     await event.answer("Accepted 💖")
     actor = mention(requester_id, info_["requester_name"])
     target = mention(target_id, info_["target_name"])
-    caption = reaction_caption(action, actor, target) if action in MOTION else f"💕 {actor} shares a moment with {target}"
+    caption = reaction_caption(action, actor, target) if action in MOTION else caption_card("💕", "Request accepted", f"{actor} shares a moment with {target}")
     media = await pick_media(action)
     if media:
         try:
@@ -3139,7 +3145,7 @@ async def cb_permission(event):
             try:
                 await event.delete()
             except Exception:
-                await event.edit("💗 Request accepted.", buttons=None)
+                await styled_send(event.edit, caption_card("💗", "Request accepted", f"{actor}  ♡  {target}"), buttons=None)
             return
     await styled_send(event.edit, caption, buttons=None)
 
@@ -3160,16 +3166,12 @@ async def cb_family(event):
         await event.answer("This request has expired", alert=True)
         return
 
-    target_user = await client.get_entity(target_id)
-    target_name = getattr(target_user, "first_name", "user")
-    requester_user = await client.get_entity(requester_id)
-    requester_name = getattr(requester_user, "first_name", "user")
-
+    target_name = info_["target_name"]
+    requester_name = info_["requester_name"]
+    sender_m = mention(requester_id, requester_name)
+    target_m = mention(target_id, target_name)
     if choice == "no":
-        await event.edit(
-            f"💔  **Declined**\n\n"
-            f"   {BULLET} {target_name} declined the {kind} request"
-        )
+        await styled_send(event.edit, closed_card(info_), buttons=None)
         await event.answer("Declined")
         return
 
@@ -3184,10 +3186,7 @@ async def cb_family(event):
                 (a, b, a_name, b_name, time.time())
             )
             conn.commit()
-            await event.edit(
-                f"💍  **{requester_name} married {target_name}**\n\n"
-                f"   _A new family begins_"
-            )
+            await styled_send(event.edit, caption_card("💍", "Just Married", f"{sender_m} married {target_m}.\n\n__A new family begins.__", "kiss"), buttons=None)
 
         elif kind == "adopt":
             cur.execute(
@@ -3196,10 +3195,7 @@ async def cb_family(event):
                 (requester_id, target_id, requester_name, target_name, time.time())
             )
             conn.commit()
-            await event.edit(
-                f"👪  **{requester_name} adopted {target_name}**\n\n"
-                f"   _Welcome to the family_"
-            )
+            await styled_send(event.edit, caption_card("👪", "Welcome Home", f"{sender_m} adopted {target_m}."), buttons=None)
 
         elif kind == "friend":
             a, b = _pair(requester_id, target_id)
@@ -3211,9 +3207,7 @@ async def cb_family(event):
                 (a, b, a_name, b_name, time.time())
             )
             conn.commit()
-            await event.edit(
-                f"🤝  **{requester_name} and {target_name} are now friends**"
-            )
+            await styled_send(event.edit, caption_card("🤝", "New Friends", f"{sender_m} and {target_m} are now friends."), buttons=None)
 
         elif kind in ("brother", "sister"):
             a, b = _pair(requester_id, target_id)
@@ -3227,10 +3221,7 @@ async def cb_family(event):
             conn.commit()
             emoji = "🤜" if kind == "brother" else "🤛"
             vibe = "Bhaichara strong" if kind == "brother" else "Behen-chara strong"
-            await event.edit(
-                f"{emoji}  **{requester_name} and {target_name} are now {kind}s**\n\n"
-                f"   _{vibe}_"
-            )
+            await styled_send(event.edit, caption_card(emoji, "Sibling Bond", f"{sender_m} and {target_m} are now {kind}s.\n\n__{vibe}__"), buttons=None)
 
         await event.answer("Accepted ✅")
     except Exception as e:
@@ -3317,6 +3308,8 @@ async def cmd_direct_custom(event):
     else:
         caption = f"{icon} **{sender.first_name}** {no_target_verb} {icon}"
 
+    if action not in MOTION:
+        caption = caption_card(icon, action.title(), caption.removeprefix(icon).removesuffix(icon).strip())
     if not await send_media_reply(event, action, caption):
         await styled_send(event.reply, caption)
 
@@ -3352,6 +3345,8 @@ async def cmd_self_fun(event):
     else:
         caption = f"✨ {mention(sender.id, sender.first_name)} {verb} ✨"
 
+    if action not in MOTION:
+        caption = caption_card("✨", action.title(), caption.strip("✨ "))
     if not await send_media_reply(event, action, caption):
         await styled_send(event.reply, caption)
 
@@ -3423,6 +3418,8 @@ async def cmd_nekos_fun(event):
     else:
         caption = f"✨ **{sender.first_name}** {verb} ✨"
 
+    if action not in MOTION:
+        caption = caption_card("✨", action.title(), caption.strip("✨ "))
     if not await send_media_reply(event, action, caption):
         await styled_send(event.reply, caption)
 
@@ -3475,13 +3472,12 @@ async def cmd_couple(event):
         except Exception as e:
             return await event.reply(error("Failed", str(e)))
 
-    caption = (
-        f"🎀 **Couple Of The Day** 🎀\n\n"
+    caption = caption_card("🎀", "Couple Of The Day",
         f"  {BULLET} {mention(a_id, a_name)} + {mention(b_id, b_name)}\n"
         f"  {BULLET} Compatibility: {pct}%"
     )
     if not await send_media_reply(event, "couple", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 async def _pick_target_or_random(event):
     """Return (user_id, name). Uses target if given, else random member."""
@@ -3520,14 +3516,13 @@ async def cmd_love(event):
     else:
         bar = "❤️"
 
-    caption = (
-        f"💕 **Love**\n\n"
+    caption = caption_card("💕", "Love",
         f"  {BULLET} {mention(sender.id, sender.first_name)} → {mention(uid, name)}\n"
         f"  {BULLET} Bond: {pct}%\n"
         f"  {BULLET} {bar}"
     )
     if not await send_media_reply(event, "love", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 @client.on(command(pattern=r"^/crush(?:@\w+)?(?:\s+.*)?$"))
@@ -3554,8 +3549,9 @@ async def cmd_crush(event):
         f"  {BULLET} Bond: {pct}%\n"
         f"  {BULLET} {bar}"
     )
+    caption = caption_card("💘", "Secret Crush", caption.removeprefix("💘 "))
     if not await send_media_reply(event, "crush", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 
 @client.on(command(pattern=r"^/iq(?:@\w+)?(?:\s+.*)?$"))
@@ -3645,8 +3641,9 @@ async def cmd_waifu(event):
         f"  {BULLET} {mention(w_id, w_name)}\n"
         f"  {BULLET} Bond: {pct}%"
     )
+    caption = caption_card("✨", "Daily Waifu", caption.removeprefix("✨ ").replace("** ✨", "**", 1))
     if not await send_media_reply(event, "waifu", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 @client.on(command(pattern=r"^/clearwaifu(?:@\w+)?$"))
 async def cmd_clear_waifu(event):
@@ -3661,13 +3658,12 @@ async def cmd_clear_waifu(event):
 async def cmd_wish(event):
     text = event.pattern_match.group(1)
     pct = random.randint(1, 100)
-    caption = (
-        f"🌠 **Wish**\n\n"
+    caption = caption_card("🌠", "Make A Wish",
         f"  {BULLET} \"{text}\"\n"
         f"  {BULLET} Chance: {pct}%"
     )
     if not await send_media_reply(event, "wish", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 @client.on(command(pattern=r"^/couple_reset(?:@\w+)?$"))
 async def cmd_couple_reset(event):
@@ -3710,15 +3706,14 @@ async def cmd_brotherhood(event):
         bar = "🤝"
         vibe = "Strangers"
 
-    caption = (
-        f"🤝 **Brotherhood**\n\n"
+    caption = caption_card("🤝", "Brotherhood",
         f"  {BULLET} {mention(sender.id, sender.first_name)} + {mention(uid, name)}\n"
         f"  {BULLET} Bhaichara: {pct}%\n"
         f"  {BULLET} Vibe: {vibe}\n"
         f"  {BULLET} {bar}"
     )
     if not await send_media_reply(event, "brotherhood", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 @client.on(command(pattern=r"^/sisterhood(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_sisterhood(event):
@@ -3744,15 +3739,14 @@ async def cmd_sisterhood(event):
         bar = "💅"
         vibe = "Just met"
 
-    caption = (
-        f"💅 **Sisterhood**\n\n"
+    caption = caption_card("💅", "Sisterhood",
         f"  {BULLET} {mention(sender.id, sender.first_name)} + {mention(uid, name)}\n"
         f"  {BULLET} Behen-chara: {pct}%\n"
         f"  {BULLET} Vibe: {vibe}\n"
         f"  {BULLET} {bar}"
     )
     if not await send_media_reply(event, "sisterhood", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 @client.on(command(pattern=r"^/friendship(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_friendship(event):
@@ -3778,15 +3772,14 @@ async def cmd_friendship(event):
         bar = "🫂"
         vibe = "Acquaintances"
 
-    caption = (
-        f"🫂 **Friendship**\n\n"
+    caption = caption_card("🫂", "Friendship",
         f"  {BULLET} {mention(sender.id, sender.first_name)} + {mention(uid, name)}\n"
         f"  {BULLET} Dosti: {pct}%\n"
         f"  {BULLET} Vibe: {vibe}\n"
         f"  {BULLET} {bar}"
     )
     if not await send_media_reply(event, "friendship", caption):
-        await event.reply(caption)
+        await styled_send(event.reply, caption)
 
 # ═══════════════════════════════════════════════════════════
 # STREAK COMMANDS
