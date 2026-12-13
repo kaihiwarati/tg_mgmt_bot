@@ -979,7 +979,7 @@ def parse_time(s: str):
 HELP_PAGES = {
     1: ("🟢 Basic", [
         "/start — Greet",
-        "/help — This menu",
+        "/help [keyword] — Search commands",
         "/id — Show IDs",
         "/uptime — Bot uptime",
     ]),
@@ -990,13 +990,15 @@ HELP_PAGES = {
     ]),
     3: ("🔴 Anti-Spam", [
         "/antiflood [on/off] [n]",
-        "/antiraid [on/off]",
+        "/antiraid [on/off] — Alert at 5 joins in 60 seconds",
+        "/dashboard — Group settings",
     ]),
     4: ("🔨 Bans", [
         "/ban — Ban user",
         "/kick — Kick user",
         "/fuck — Ban (fun)",
         "/mute — Mute user",
+        "/unmute — Restore messaging",
         "/tmute <time> — Temp mute",
         "/unban — Unban user",
     ]),
@@ -1010,7 +1012,7 @@ HELP_PAGES = {
         "/unpin — Unpin",
         "/lockall — Lock all",
         "/unlockall — Unlock all",
-        "/locks — List locks",
+        "/lock <type> — Restrict content",
     ]),
     7: ("⚠️ Warn & Tag", [
         "/warn — Warn user",
@@ -1099,32 +1101,90 @@ def help_page_text(page: int) -> str:
     return f"📖 **Help** {DOT} {page}/{TOTAL_HELP_PAGES}\n\n{heading}\n\n{body}"
 
 
+def topic_buttons(pages):
+    buttons = [Button.inline(HELP_PAGES[p][0], f"help:{p}".encode()) for p in pages]
+    return [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+
+
+def directory():
+    return (
+        "📚 **Command guide**\n\nChoose a topic or search with `/help mute`.\n"
+        "Group admins can check settings with /dashboard.",
+        topic_buttons(HELP_PAGES) + [[Button.inline("⌂ Home", b"start_back")]],
+    )
+
+
+def find_commands(query):
+    term = query.strip().casefold().lstrip("/").strip()
+    if not term:
+        return directory()
+    matches = []
+    for page, (title, lines) in HELP_PAGES.items():
+        for line in lines:
+            if term in line.casefold() or term in title.casefold():
+                matches.append((page, line.strip()))
+    matches.sort(key=lambda item: item[1].split()[0].casefold() != "/" + term)
+    if not matches:
+        return "No matches. Try /help games or choose a topic.", topic_buttons(HELP_PAGES)
+    shown = matches[:8]
+    text = f"🔎 **Commands** · {len(shown)} of {len(matches)}\n\n"
+    text += "\n".join(line for _, line in shown)
+    pages = dict.fromkeys(page for page, _ in matches)
+    return text, topic_buttons(pages) + [[Button.inline("All topics", b"topics")]]
+
+
 def help_page_buttons(page: int):
     return [
-        [Button.inline("◀ Back", b"start_back")],
-        [
-            Button.inline("◀", f"help:{page-1}".encode()),
-            Button.inline(f"{page}/{TOTAL_HELP_PAGES}", b"noop"),
-            Button.inline("▶", f"help:{page+1}".encode()),
-        ],
+        [Button.inline("‹ Prev", f"help:{page-1}".encode()),
+         Button.inline("All topics", b"topics"),
+         Button.inline("Next ›", f"help:{page+1}".encode())],
+        [Button.inline("⌂ Home", b"start_back")],
     ]
 
 
 def start_hero(name: str) -> str:
     return (
-        f"👋 Hey **{name}**\n\n"
-        f"I keep your group clean, safe, and a bit fun.\n\n"
-        f"  {BULLET} Uptime: {humanize_uptime(time.time() - START_TIME)}\n"
-        f"  {BULLET} Commands: 70+\n\n"
-        f"📖 /help for all commands"
+        f"👋 **Welcome to {BOT_NAME}, {name}!**\n\n"
+        "🔥 Build a daily /streak and meet your group with /profile.\n"
+        "🎮 Start a round of /wyr or try /truth.\n\n"
+        "🛡 Admins · /dashboard for group settings\n"
+        "🔎 Search commands · /help mute"
     )
 
 
 def start_buttons():
     return [
-        [Button.inline("📖 Help", b"help:1"), Button.inline("🆔 My ID", b"myid")],
-        [Button.inline("🎲 Fun", b"fun"), Button.inline("👑 Admin", b"admin")],
+        [Button.inline("📚 All commands", b"topics"), Button.inline("🆔 My ID", b"myid")],
+        [Button.inline("🎮 Games", b"help:11"), Button.inline("🔥 Streaks", b"help:12")],
+        [Button.inline("👪 Profile & family", b"help:13"), Button.inline("🛡 Admin guide", b"help:3")],
     ]
+
+
+@client.on(events.CallbackQuery(data=b"topics"))
+async def cb_topics(event):
+    text, buttons = directory()
+    await event.answer()
+    await event.edit(text, buttons=buttons)
+
+
+@client.on(events.NewMessage(pattern=r"^/dashboard(?:@\w+)?$"))
+async def cmd_dashboard(event):
+    if not event.is_group:
+        return await event.reply("Use /dashboard in a group you manage.")
+    if not await require_admin(event):
+        return
+    chat = event.chat_id
+    limit = get_setting(chat, "antiflood")
+    flood = f"{limit} messages in 10s" if limit else "Off"
+    raid = "On" if get_setting(chat, "antiraid") else "Off"
+    greetings = get_setting(chat, "greetings", "on")
+    await event.reply(
+        f"🛡 **Group settings**\n\n"
+        f"Anti-flood · {flood}\nJoin alerts · {raid}\n"
+        f"Warning limit · {warn_limit(chat)}\nGreetings · {greetings}\n\n"
+        "Use /antiflood, /antiraid or /setwarns to adjust settings.",
+        buttons=topic_buttons([3, 7, 8, 5]),
+    )
 
 
 @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
@@ -1144,9 +1204,10 @@ async def cmd_start(event):
     await event.reply(hero, buttons=start_buttons())
 
 
-@client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?$"))
+@client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_help(event):
-    await event.reply(help_page_text(1), buttons=help_page_buttons(1))
+    text, buttons = find_commands(event.pattern_match.group(1) or "")
+    await event.reply(text, buttons=buttons)
 
 
 @client.on(events.CallbackQuery(data=re.compile(rb"^help:(\d+)$")))
@@ -1577,6 +1638,8 @@ async def cmd_antiflood(event):
     mode = (event.pattern_match.group(1) or "").lower()
     n = event.pattern_match.group(2)
     if mode == "on":
+        if n and (len(n) > 4 or int(n) < 2):
+            return await event.reply("Choose a limit from 2 to 9999 messages per 10 seconds.")
         limit = int(n) if n else 5
         set_setting(chat_id, "antiflood", limit)
         return await event.reply(success("Anti-flood ON", [("Limit", f"{limit} msgs / 10s")]))
@@ -1596,9 +1659,10 @@ async def cmd_antiraid(event):
     mode = (event.pattern_match.group(1) or "").lower()
     if mode == "on":
         set_setting(chat_id, "antiraid", 1)
-        return await event.reply(success("Anti-raid ON", [("Policy", "auto-ban <60s")]))
+        return await event.reply(success("Anti-raid ON", [("Alert only", "5 distinct joins in 60s · no automatic bans")]))
     if mode == "off":
         del_setting(chat_id, "antiraid")
+        _join_windows.pop(chat_id, None)
         return await event.reply(success("Anti-raid OFF"))
     state = "ON" if get_setting(chat_id, "antiraid") else "OFF"
     await event.reply(info("Anti-raid", [("Status", state)]))
@@ -2289,11 +2353,34 @@ async def _send_stored_media(chat_id: int, ref: str, caption: str) -> bool:
     return False
 
 
+_join_windows = {}
+
+
+def join_surge(chat, ids, now):
+    recent, until = _join_windows.get(chat, ({}, 0))
+    if now < until:
+        return False
+    recent = {uid: t for uid, t in recent.items() if now - t < 60}
+    recent.update({uid: now for uid in ids if uid})
+    if len(recent) >= 5:
+        _join_windows[chat] = ({}, now + 300)
+        return True
+    _join_windows[chat] = (recent, 0)
+    return False
+
+
 @client.on(events.ChatAction)
 async def on_chat_action(event):
     if not event.is_group:
         return
     chat_id = event.chat_id
+    if (event.user_joined or event.user_added) and get_setting(chat_id, "antiraid"):
+        if join_surge(chat_id, event.user_ids or [], time.monotonic()):
+            try:
+                await event.reply("⚠️ **Join surge** · At least 5 accounts joined in 60 seconds. "
+                                  "Admins, please review recent joins. No accounts were banned.")
+            except Exception as exc:
+                log("Join alert failed", type(exc).__name__)
     if get_setting(chat_id, "greetings", "on") != "on":
         return
 
