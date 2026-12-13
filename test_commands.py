@@ -76,6 +76,40 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             mute.assert_awaited_once()
             self.assertEqual(mute.call_args.args, (-100, 42))
 
+    async def test_group_stats_isolation(self):
+        bot.increment_messages(-100, 1)
+        bot.increment_messages(-200, 2)
+        bot.increment_messages(-200, 3)
+        bot.increment_messages(10, 2)
+        self.assertEqual([tuple(r) for r in bot.tracked_groups()], [(-200, 2), (-100, 1)])
+        for sub in ("", "groups", "users", "active"):
+            e = self.event(sub)
+            await bot.cmd_stats(e)
+            response = e.reply.call_args.args[0]
+            self.assertIn("Group stats", response)
+            self.assertNotIn("-200", response)
+        bot.is_admin.return_value = False
+        await bot.cmd_stats(e)
+        self.assertIn("Permission denied", e.reply.call_args.args[0])
+
+    async def test_private_stats_require_configured_owner(self):
+        e = self.event("groups")
+        e.is_group = False
+        e.is_private = True
+        with patch.object(bot, "SUPERADMINS", set()):
+            await bot.cmd_stats(e)
+            self.assertIn("Permission denied", e.reply.call_args.args[0])
+        with patch.object(bot, "SUPERADMINS", {4}), patch.object(bot, "client", AsyncMock()) as client:
+            client.get_me.return_value = SimpleNamespace(username="example")
+            bot.increment_messages(-100, 4)
+            await bot.cmd_stats(e)
+            self.assertIn("-100", e.reply.call_args.args[0])
+            e.pattern_match.group.return_value = ""
+            e.pattern_match.group.side_effect = None
+            await bot.cmd_stats(e)
+            self.assertIn("TRACKED GROUPS", e.reply.call_args.args[0])
+            client.iter_dialogs.assert_not_called()
+
     def test_all_help_topics_fit(self):
         commands = set()
         for page, (_, lines) in bot.HELP_PAGES.items():

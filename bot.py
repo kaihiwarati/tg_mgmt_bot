@@ -1109,12 +1109,12 @@ HELP_PAGES = {
         "/clearphoto — Reset photo",
     ]),
         14: ("📊 Statistics", [
-        "/stats — Full bot stats",
-        "/stats groups — All groups",
+        "/stats — Group summary (admins)",
+        "/stats groups — Current group",
         "/stats users — User counts",
         "/clearwaifu — Clear all daily picks (owner)",
         "/stats active — Today's activity",
-        "(superadmin only)",
+        "Global reports: configured owner in private chat only",
     ]),
 }
 TOTAL_HELP_PAGES = len(HELP_PAGES)
@@ -1326,15 +1326,49 @@ async def cmd_uptime(event):
 # ═══════════════════════════════════════════════════════════
 
 def _is_superadmin(user_id: int) -> bool:
-    return not SUPERADMINS or user_id in SUPERADMINS
+    return user_id in SUPERADMINS
+
+
+def tracked_groups():
+    # Bots cannot enumerate dialogs. Count groups with locally recorded activity.
+    return cur.execute("""
+        SELECT chat_id, SUM(total_messages) AS messages
+        FROM user_stats WHERE chat_id < 0
+        GROUP BY chat_id ORDER BY messages DESC, chat_id
+    """).fetchall()
+
+
+async def _group_stats(event, sub):
+    chat = event.chat_id
+    users, messages = cur.execute("""
+        SELECT COUNT(*), COALESCE(SUM(total_messages), 0)
+        FROM user_stats WHERE chat_id=?
+    """, (chat,)).fetchone()
+    active, today = cur.execute("""
+        SELECT COUNT(*), COALESCE(SUM(today_count), 0)
+        FROM streaks WHERE chat_id=? AND last_counted=?
+    """, (chat, _today_str())).fetchone()
+    fields = [("Tracked members", str(users)), ("Messages", str(messages))]
+    if sub == "groups":
+        fields.insert(0, ("This group", f"`{chat}`"))
+    elif sub == "users":
+        fields = [fields[0], ("Active today", str(active))]
+    elif sub == "active":
+        fields = [("Active today", str(active)), ("Messages today", str(today))]
+    else:
+        fields += [("Active today", str(active)), ("Messages today", str(today))]
+    await event.reply(info("Group stats · UTC", fields))
 
 
 @client.on(events.NewMessage(pattern=r"^/stats(?:@\w+)?(?:\s+(\w+))?$"))
 async def cmd_stats(event):
-    if not _is_superadmin(event.sender_id):
-        return await event.reply(error("Permission denied", "Only bot owner can use this"))
-
     sub = (event.pattern_match.group(1) or "").lower()
+    if event.is_group:
+        if await require_admin(event):
+            await _group_stats(event, sub)
+        return
+    if not event.is_private or not _is_superadmin(event.sender_id):
+        return await event.reply(error("Permission denied", "Global stats require a configured bot owner."))
 
     if sub == "groups":
         return await _stats_groups(event)
@@ -1355,10 +1389,7 @@ async def _stats_full(event):
         started = datetime.fromtimestamp(START_TIME).strftime("%Y-%m-%d %H:%M")
 
         # Groups
-        groups = 0
-        async for d in client.iter_dialogs():
-            if d.is_group or d.is_channel:
-                groups += 1
+        groups = len(tracked_groups())
 
         # DB stats
         cur.execute("SELECT COALESCE(SUM(total_messages), 0) AS c FROM user_stats")
@@ -1424,7 +1455,7 @@ async def _stats_full(event):
         lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         lines.append("")
 
-        lines.append(f"  {ARROW}  👥  **TOTAL GROUPS:** {groups}")
+        lines.append(f"  {ARROW}  👥  **TRACKED GROUPS:** {groups}")
         lines.append(f"  {ARROW}  💬  **TOTAL MESSAGES:** {total_msgs:,}")
         lines.append(f"  {ARROW}  🎯  **FILTERS:** {filters}")
         lines.append(f"  {ARROW}  ⚠️  **WARNINGS:** {warns}")
@@ -1467,10 +1498,7 @@ async def _stats_groups(event):
     try:
         ARROW = "⟶"
         lines = []
-        groups = []
-        async for d in client.iter_dialogs():
-            if d.is_group or d.is_channel:
-                groups.append((d.id, d.title or "Untitled"))
+        groups = tracked_groups()
 
         lines.append("╭━━━━━━━━━━━━━━━━━━━━━━━━━╮")
         lines.append(f"┃  👥  **GROUPS**  ·  {len(groups)}  👥  ┃")
@@ -1480,8 +1508,8 @@ async def _stats_groups(event):
         if not groups:
             lines.append(f"  {ARROW}  _No groups yet_")
         else:
-            for gid, gname in groups[:20]:
-                lines.append(f"  {ARROW}  `{gid}` · {gname}")
+            for gid, messages in groups[:20]:
+                lines.append(f"  {ARROW}  `{gid}` · {messages} messages")
             if len(groups) > 20:
                 lines.append(f"  {ARROW}  ... and {len(groups) - 20} more")
 
