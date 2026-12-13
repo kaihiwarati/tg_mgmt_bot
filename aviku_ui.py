@@ -13,12 +13,18 @@ class Button:
         payload = data if data is not None else text
         code = payload.decode() if isinstance(payload, bytes) else payload
         danger = code.endswith((":close", ":end", ":stop")) or ":no:" in code
-        kwargs.setdefault("style", "danger" if danger else "primary")
-        return TelegramButton.inline(lettering(text), payload, **kwargs)
+        # Telegram owns the button fill. Use the native theme and visible accents.
+        accent = "🖤" if danger else "🩷"
+        if code.startswith("round:"):
+            accent = "🖤" if int(code[-1]) % 2 else "🩷"
+        label = lettering(text)
+        if " " in label and not label[0].isalnum() and label[0] not in ("‹", "↻"):
+            label = label.split(" ", 1)[1].strip() or label
+        return TelegramButton.inline(f"{accent} {label}", payload, **kwargs)
 
     @staticmethod
     def url(text, url, **kwargs):
-        return TelegramButton.url(lettering(text), url, style="primary", **kwargs)
+        return TelegramButton.url("🖤 " + lettering(text), url, **kwargs)
 
 
 def units(text):
@@ -57,6 +63,13 @@ def install(client):
                 message = "🎧  " + lettering("Music") + "\n\n" + message
             elif message.startswith(("✅", "⚠️", "❌", "ℹ️", "💔", "⏳", "📌", "🛡")):
                 message = "✦  " + lettering("Aviku") + "\n\n" + message
+        if isinstance(message, str) and "\n" in message:
+            heading, body = message.split("\n", 1)
+            if heading.endswith("  ✦"):
+                heading = heading[:-1] + "🩷"
+            elif heading.startswith(("🎬 ", "📚 ", "🎮 ", "🛡 ", "🌙 ", "🔇 ", "🔊 ", "💌 ")):
+                heading += "  🩷"
+            message = heading + "\n" + body
         text, entities = await parse(message, parse_mode)
         return decorate(text, entities)
 

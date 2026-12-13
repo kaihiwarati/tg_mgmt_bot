@@ -3,6 +3,7 @@ import asyncio
 import os
 import re
 import tempfile
+import shutil
 import json
 import time
 import random
@@ -14,7 +15,7 @@ from telethon import TelegramClient, events
 from aviku_ui import Button, lettering
 from telethon.sessions import StringSession
 
-TITLE = "🎧  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  ✦"
+TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
 GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /end\n"
          "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
@@ -148,19 +149,13 @@ def clock(seconds):
 
 
 def duration(path):
-    # FFmpeg writes Ogg Opus. Its final granule counts samples at 48 kHz.
+    # 48 kHz signed 16-bit mono, 96,000 bytes for each second.
     if not isinstance(path, Path):
         return 0
     try:
-        with path.open("rb") as fp:
-            fp.seek(max(0, path.stat().st_size - 65536))
-            tail = fp.read()
-        pos = tail.rfind(b"OggS")
-        if pos >= 0:
-            return round(int.from_bytes(tail[pos+6:pos+14], "little") / 48000)
+        return round(path.stat().st_size / 96000)
     except OSError:
-        pass
-    return 0
+        return 0
 
 
 class Player:
@@ -190,10 +185,10 @@ class Player:
             self.library.mkdir(parents=True, exist_ok=True)
             if not path.exists() and len(list(self.library.glob("*.ogg"))) >= 8:
                 raise PlayerNotice("Eight saved songs already. Use /forgetaudio title first.")
-            _, audio = await self.prepare(msg)
+            _, audio = await self.prepare(msg, archive=True)
             tmp = path.with_suffix(".tmp")
             try:
-                await asyncio.to_thread(tmp.write_bytes, audio.read_bytes())
+                await asyncio.to_thread(shutil.copyfile, audio, tmp)
                 tmp.replace(path)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -250,10 +245,10 @@ class Player:
         elapsed = max(0, int((self.paused_at if self.paused else time.monotonic()) - self.started))
         elapsed = min(total, elapsed) if total else elapsed
         filled = min(10, int(10 * elapsed / total)) if total else 0
-        bar = "■" * filled + "◉" + "□" * (10 - filled)
+        bar = "■" * filled + "🩷" + "□" * (10 - filled)
         status = "Paused" if self.paused else "Playing"
         loop = "on" if self.loop else "off"
-        text = (f"🎧  {lettering('Now Playing')}\n\n🎶 Stream Details\n"
+        text = (f"🖤  {lettering('Now Playing')}  🩷\n\n🎶 Stream Details\n"
                 f"• Track: {name}\n• Progress: {clock(elapsed)} {bar} {clock(total) if total else '—'}\n"
                 f"• Status: {status} · Loop: {loop} · Queue: {count}\n"
                 f"• Source: {source}\n• Requested by: {requester}")
@@ -276,24 +271,31 @@ class Player:
             if not self.tracks:
                 return
 
-    async def prepare(self, msg):
+    async def prepare(self, msg, archive=False):
         if not msg or not (msg.audio or msg.voice):
             raise PlayerNotice("Reply to a Telegram audio file or voice note with /play.")
         f = msg.file
         if not 0 < (f.size or 0) <= 20_000_000 or not 0 < (f.duration or 0) <= 900:
             raise PlayerNotice("Choose audio up to 20 MB and 15 minutes.")
         data = await asyncio.wait_for(msg.download_media(file=bytes), 90)
-        return await self.encode(data, f.title or f.name or "Voice note")
+        return await self.encode(data, f.title or f.name or "Voice note", archive=archive)
 
-    async def encode(self, data, title):
+    async def encode(self, data, title, archive=False):
         if not self.folder:
             self.folder = tempfile.TemporaryDirectory(prefix="aviku-")
-        path = Path(self.folder.name) / (os.urandom(12).hex() + ".ogg")
+        # Keep the permanent library compact. Decode queue items once, before
+        # joining, so the native call thread never waits on a live FFmpeg pipe.
+        path = Path(self.folder.name) / (os.urandom(12).hex() + (".ogg" if archive else ".pcm"))
+        if not archive and shutil.disk_usage(self.folder.name).free < 110_000_000:
+            raise PlayerNotice("Not enough temporary storage. Let the queue play down first.")
+        output = ("-c:a", "libopus", "-b:a", "96k") if archive else (
+            "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le")
+        priority = ("nice", "-n", "10") if sys.platform.startswith("linux") and shutil.which("nice") else ()
         # Only decode audio containers from stdin. Never open user URLs or playlists.
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "pipe",
+            *priority, "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1", "-protocol_whitelist", "pipe",
             "-format_whitelist", "mp3,ogg,mov,flac,wav,aac,matroska", "-i", "pipe:0",
-            "-map", "0:a:0", "-vn", "-t", "900", "-c:a", "libopus", "-b:a", "96k",
+            "-map", "0:a:0", "-vn", "-t", "900", *output,
             str(path), stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
             await asyncio.wait_for(proc.communicate(data), 90)
@@ -309,8 +311,11 @@ class Player:
         return title, path
 
     async def play(self, chat):
-        from pytgcalls.types import MediaStream, GroupCallConfig
-        stream = MediaStream(self.tracks[0][1], video_flags=MediaStream.Flags.IGNORE)
+        from ntgcalls import MediaSource
+        from pytgcalls.types import GroupCallConfig
+        from pytgcalls.types.raw import AudioParameters, AudioStream, Stream
+        stream = Stream(microphone=AudioStream(
+            MediaSource.FILE, str(self.tracks[0][1]), AudioParameters(48000, 1)))
         await self.calls.play(chat, stream, config=GroupCallConfig(auto_start=False))
         self.paused = False
         self.started = time.monotonic()
@@ -340,18 +345,39 @@ class Player:
 
     async def find_song(self, query, event, generation):
         query = valid_query(query)
-        if time.monotonic() >= self.retry_youtube:
-            await event.reply("🔎  Searching YouTube…", parse_mode=None)
-            try:
-                return await youtube(query)
-            except PlayerNotice as exc:
-                print("Music search:", str(exc))
-                if isinstance(exc, SignInRequired):
-                    self.retry_youtube = time.monotonic() + 900
-        if generation != self.generation:
-            raise PlayerNotice("Search cancelled.")
-        await event.reply("🎧  Checking SoundCloud for a full track…", parse_mode=None)
-        return await soundcloud(query)
+        if time.monotonic() < self.retry_youtube:
+            await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
+            return await soundcloud(query)
+
+        await event.reply("🩷  Searching for a full track…", parse_mode=None)
+        yt = asyncio.create_task(youtube(query))
+        tasks = [yt]
+        try:
+            # Give YouTube a short head start, then accept the first full track.
+            done, _ = await asyncio.wait(tasks, timeout=1.5)
+            pending = set(tasks)
+            while pending:
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    pending.remove(task)
+                    try:
+                        return task.result()
+                    except PlayerNotice as exc:
+                        if task is yt and isinstance(exc, SignInRequired):
+                            self.retry_youtube = time.monotonic() + 900
+                        if len(tasks) == 2 and not pending:
+                            raise
+                if len(tasks) == 1:
+                    tasks.append(asyncio.create_task(soundcloud(query)))
+                    pending.add(tasks[-1])
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def control(self, chat, action, event):
         found = None
@@ -371,7 +397,7 @@ class Player:
                 try:
                     saved = self.saved_path(words[1])
                     if saved.is_file():
-                        found = (saved.read_bytes(), "Saved · " + " ".join(words[1].split()).title())
+                        found = (await asyncio.to_thread(saved.read_bytes), "Saved · " + " ".join(words[1].split()).title())
                     else:
                         found = await self.find_song(words[1], event, generation)
                 finally:
