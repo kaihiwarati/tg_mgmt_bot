@@ -56,3 +56,33 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.p.calls.play.call_args.kwargs["config"].auto_start)
         await self.p.advance(-5)
         self.assertFalse(path.exists())
+
+    async def test_song_search_and_queue(self):
+        from unittest.mock import patch
+        e = NS(raw_text="/play Artist Song", reply=AsyncMock())
+        p = self.p
+        p.encode = AsyncMock(side_effect=[("First", Mock()), ("Second", Mock())])
+        p.play = AsyncMock()
+        with patch("voice_player.youtube", AsyncMock(return_value=(b"audio", "Title"))) as search:
+            await p.control(-5, "play", e)
+            search.assert_awaited_once_with("Artist Song")
+            e.raw_text = "!play Another song"
+            await p.control(-5, "play", e)
+        p.play.assert_awaited_once_with(-5)
+        self.assertEqual([t[0] for t in p.tracks], ["First", "Second"])
+
+    async def test_cancel_search(self):
+        from unittest.mock import patch
+        async def slow(query):
+            await self.p.control(-5, "end", None)
+            return b"audio", "Cancelled"
+        with patch("voice_player.youtube", slow):
+            with self.assertRaisesRegex(PlayerNotice, "cancelled"):
+                await self.p.control(-5, "play", NS(raw_text="/play test", reply=AsyncMock()))
+        self.assertFalse(self.p.tracks)
+        self.assertFalse(self.p.searching)
+
+    async def test_reject_urls(self):
+        from voice_player import youtube
+        with self.assertRaises(PlayerNotice):
+            await youtube("https://example.org/")
