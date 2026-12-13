@@ -110,6 +110,61 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("TRACKED GROUPS", e.reply.call_args.args[0])
             client.iter_dialogs.assert_not_called()
 
+    def button_event(self, data):
+        e = self.event(data.encode())
+        e.get_sender.return_value = SimpleNamespace(first_name="Kai")
+        return e
+
+    async def test_private_cards(self):
+        for action in ("profile", "streak"):
+            e = self.button_event(action)
+            await bot.cb_menu(e)
+            e.edit.assert_not_called()
+            self.assertTrue(e.answer.call_args.kwargs["alert"])
+            self.assertIn("0/50", e.answer.call_args.args[0])
+
+    async def test_button_permissions(self):
+        for action in ("admin", "activity", "set:warn:5"):
+            bot.is_admin.return_value = False
+            e = self.button_event(action)
+            await bot.cb_menu(e)
+            e.edit.assert_not_called()
+            self.assertIn("Only group admins", e.answer.call_args.args[0])
+        self.assertEqual(bot.warn_limit(-100), 3)
+        bot.is_admin.return_value = True
+        for action in ("set:warn:0", "set:warn:99", "set:fake:1"):
+            e = self.button_event(action)
+            await bot.cb_menu(e)
+            e.edit.assert_not_called()
+        e = self.button_event("set:warn:5")
+        e.is_group = False
+        await bot.cb_menu(e)
+        self.assertEqual(bot.warn_limit(-100), 3)
+
+    async def test_live_menu_options(self):
+        for action in ["games", "truth", "dare", "board", "admin", "activity", *bot.OPTIONS]:
+            e = self.button_event(action)
+            await bot.cb_menu(e)
+            e.edit.assert_awaited_once()
+            for row in e.edit.call_args.kwargs["buttons"]:
+                for button in row:
+                    self.assertLessEqual(len(button.data), 64)
+        for action, (key, _, _, choices) in bot.OPTIONS.items():
+            for value in choices:
+                e = self.button_event(f"set:{action}:{value}")
+                await bot.cb_menu(e)
+                self.assertIn("Group settings", e.edit.call_args.args[0])
+                self.assertIsNone(bot.get_setting(-200, key))
+                stored = bot.get_setting(-100, key)
+                if action in ("raid", "flood") and value == "off":
+                    self.assertIsNone(stored)
+                else:
+                    self.assertEqual(stored, "1" if action == "raid" else value)
+        e = self.button_event("poll")
+        e.reply.return_value = SimpleNamespace(id=111)
+        await bot.cb_menu(e)
+        self.assertIn("|", bot.get_setting(-100, "wyr_opts_111"))
+
     def test_all_help_topics_fit(self):
         commands = set()
         for page, (_, lines) in bot.HELP_PAGES.items():
