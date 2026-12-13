@@ -121,3 +121,41 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             search.assert_not_called()
             p.encode.assert_awaited_once_with(b"sound", "Saved · Some Title")
             self.assertEqual(p.saved_path("../escape").parent, p.library)
+
+    async def test_automatic_fallback_and_cooldown(self):
+        from unittest.mock import patch
+        from voice_player import SignInRequired
+        e = NS(raw_text="/play Artist Song", reply=AsyncMock())
+        p = self.p
+        p.encode = AsyncMock(return_value=("SoundCloud · Song", Mock()))
+        p.play = AsyncMock()
+        with patch("voice_player.youtube", AsyncMock(side_effect=SignInRequired("sign-in"))) as yt, \
+             patch("voice_player.soundcloud", AsyncMock(return_value=(b"track", "SoundCloud · Song"))) as sc:
+            await p.control(-5, "play", e)
+            await p.control(-5, "play", e)
+            yt.assert_awaited_once_with("Artist Song")
+            self.assertEqual(sc.await_count, 2)
+            p.play.assert_awaited_once_with(-5)
+            self.assertEqual(len(p.tracks), 2)
+
+    def test_soundcloud_match(self):
+        from voice_player import matches
+        entry = dict(title="Perfect", uploader="Ed Sheeran", duration=240,
+                     webpage_url="https://soundcloud.com/edsheeran/perfect")
+        self.assertTrue(matches("ed sheeran perfect", entry))
+        for overrides in [dict(duration=30), dict(duration=901), dict(title="Perfect Remix"),
+                          dict(title="Perfect (Cover)"), dict(title="Perfect Snippet"),
+                          dict(webpage_url="https://example.org/song"), dict(uploader="Someone else")]:
+            self.assertFalse(matches("Ed Sheeran Perfect", dict(entry, **overrides)))
+        self.assertTrue(matches("perfect remix", dict(entry, title="Perfect remix")))
+
+    async def test_fallback_skips_bad_download(self):
+        import json
+        from unittest.mock import patch
+        from voice_player import soundcloud
+        rows = [dict(title="Song", duration=210, webpage_url="https://soundcloud.com/artist/" + k)
+                for k in ("first", "second")]
+        output = "\n".join(map(json.dumps, rows)).encode()
+        with patch("voice_player.run_search", AsyncMock(return_value=(output, b""))), \
+             patch("voice_player.download", AsyncMock(side_effect=[(None,"unavailable"),(b"track","Song")])):
+            self.assertEqual(await soundcloud("Song"), (b"track", "SoundCloud · Song"))

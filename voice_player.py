@@ -3,6 +3,9 @@ import asyncio
 import os
 import re
 import tempfile
+import json
+import time
+import unicodedata
 import hashlib
 import sys
 from pathlib import Path
@@ -10,7 +13,7 @@ from telethon import Button, TelegramClient, events
 from telethon.sessions import StringSession
 
 TITLE = "🎧  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  ✦"
-GUIDE = ("Start a group voice chat. Try /play song name for YouTube, or reply to audio "
+GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /end\n"
          "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
@@ -35,41 +38,106 @@ def youtube_error(stderr):
     return "No playable YouTube match within 15 minutes and 20 MB"
 
 
-async def youtube(query):
-    """Only allow YouTube searches, never a caller-supplied URL or downloader option."""
+def valid_query(query):
     query = " ".join(query.split())
     if not query or len(query) > 150 or "://" in query or "\0" in query:
         raise PlayerNotice("Use /play followed by a song name and artist (up to 150 characters).")
-    with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
-        output = Path(tmp) / "track"
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
-            "--quiet", "--no-progress", "--no-cache-dir", "--ignore-errors",
-            "--max-downloads", "1", "--force-ipv4",
-            "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1",
-            "--max-filesize", "20000000", "--match-filter", "duration > 0 & duration <= 900 & !is_live",
-            "-f", "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]",
-            "--no-simulate", "--print", "after_move:%(title)s", "--encoding", "utf-8",
-            "--fixup", "never", "-o", str(output), "--", "ytsearch3:" + query,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env={k: v for k, v in os.environ.items() if k.upper() in
+    return query
+
+
+async def run_search(*args, timeout=45):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+        "--quiet", "--no-progress", "--no-cache-dir", "--ignore-errors", "--force-ipv4",
+        "--socket-timeout", "8", "--retries", "1", "--extractor-retries", "1",
+        "--encoding", "utf-8", *args,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={k: v for k, v in os.environ.items() if k.upper() in
                  {"PATH", "HOME", "LANG", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "USERPROFILE",
                   "LOCALAPPDATA", "APPDATA", "PYTHONPATH", "PATHEXT", "WINDIR"}})
-        try:
-            result, errors = await asyncio.wait_for(proc.communicate(), 75)
-        except asyncio.TimeoutError:
-            raise PlayerNotice("YouTube timed out. Try again or reply to an audio upload with /play.")
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        # yt-dlp exits 101 at --max-downloads and may return 1 after a skipped match.
-        # Only accept a completed download with an after_move title.
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def download(source, selector, minimum, timeout):
+    with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
+        output = Path(tmp) / "track"
+        result, errors = await run_search(
+            "--max-downloads", "1", "--max-filesize", "20000000",
+            "--match-filter", f"duration > {minimum} & duration <= 900 & !is_live",
+            "-f", selector, "--abort-on-unavailable-fragments", "--fragment-retries", "1",
+            "--no-simulate", "--print", "after_move:%(title)s", "--fixup", "never",
+            "-o", str(output), "--", source, timeout=timeout)
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
-            reason = youtube_error(errors)
-            print("YouTube:", reason, "exit", proc.returncode)
-            raise PlayerNotice(reason + ". Try another title or DM me audio captioned /saveaudio song name.")
-        return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip() or query
+            return None, youtube_error(errors) if source.startswith("ytsearch") else "Unavailable"
+        return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip()
+
+
+class SignInRequired(PlayerNotice):
+    pass
+
+
+async def youtube(query):
+    try:
+        data, title = await download("ytsearch3:" + valid_query(query),
+            "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 45)
+    except asyncio.TimeoutError:
+        raise PlayerNotice("YouTube timed out.")
+    if not data:
+        if "sign-in" in title or "rate-limiting" in title:
+            raise SignInRequired(title)
+        raise PlayerNotice(title)
+    return data, title
+
+
+def words(text):
+    normalized = unicodedata.normalize("NFKC", text.casefold())
+    return set(re.findall(r"[^\W_]+", normalized))
+
+
+def matches(query, entry):
+    title = entry.get("title") or ""
+    artist = entry.get("uploader") or ""
+    duration = entry.get("duration") or 0
+    url = entry.get("webpage_url") or ""
+    if not (35 < duration <= 900) or not re.fullmatch(r"https://soundcloud\.com/[\w-]+/[\w-]+", url):
+        return False
+    requested = words(query) - {"official", "video", "audio", "lyrics", "by", "music"}
+    actual = words(title)
+    variants = {"remix", "cover", "slowed", "sped", "nightcore", "instrumental", "karaoke",
+                "bootleg", "rework", "mashup", "edit", "live", "flip", "acoustic", "reverb"}
+    if actual & {"preview", "snippet", "teaser"} or (actual & variants) - requested:
+        return False
+    return bool(requested & actual) and requested <= (actual | words(artist))
+
+
+async def soundcloud(query):
+    query = valid_query(query)
+    try:
+        async with asyncio.timeout(65):
+            results, _ = await run_search("--flat-playlist", "--dump-json", "--", "scsearch8:" + query, timeout=20)
+            attempts = 0
+            for line in results.splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not matches(query, entry):
+                    continue
+                attempts += 1
+                data, title = await download(entry["webpage_url"],
+                    "bestaudio[format_id!*=preview][filesize<=?20000000]", 35, 40)
+                if data:
+                    return data, "SoundCloud · " + title
+                if attempts >= 3:
+                    break
+    except asyncio.TimeoutError:
+        raise PlayerNotice("SoundCloud timed out. Try again in a moment.")
+    raise PlayerNotice("No matching full track available on SoundCloud. Try the artist and title.")
 
 
 class Player:
@@ -82,6 +150,7 @@ class Player:
         self.folder = None
         self.searching = False
         self.generation = 0
+        self.retry_youtube = 0
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
 
     def saved_path(self, name):
@@ -205,6 +274,21 @@ class Player:
         await self.play(chat)
         old.unlink(missing_ok=True)
 
+    async def find_song(self, query, event, generation):
+        query = valid_query(query)
+        if time.monotonic() >= self.retry_youtube:
+            await event.reply("🔎  Searching YouTube…", parse_mode=None)
+            try:
+                return await youtube(query)
+            except PlayerNotice as exc:
+                print("Music search:", str(exc))
+                if isinstance(exc, SignInRequired):
+                    self.retry_youtube = time.monotonic() + 900
+        if generation != self.generation:
+            raise PlayerNotice("Search cancelled.")
+        await event.reply("🎧  Checking SoundCloud for a full track…", parse_mode=None)
+        return await soundcloud(query)
+
     async def control(self, chat, action, event):
         found = None
         if action == "end":
@@ -214,7 +298,7 @@ class Player:
         if action == "play":
             words = (getattr(event, "raw_text", "") or "").split(maxsplit=1)
             if self.searching:
-                raise PlayerNotice("A YouTube search is already in progress.")
+                raise PlayerNotice("A music search is already in progress.")
             if len(words) == 2:
                 if len(self.tracks) >= 8:
                     raise PlayerNotice("Queue full. Skip a track first.")
@@ -225,8 +309,7 @@ class Player:
                     if saved.is_file():
                         found = (saved.read_bytes(), "Saved · " + " ".join(words[1].split()).title())
                     else:
-                        await event.reply("🔎  Searching YouTube…", parse_mode=None)
-                        found = await youtube(words[1])
+                        found = await self.find_song(words[1], event, generation)
                 finally:
                     self.searching = False
         async with self.lock:
