@@ -53,15 +53,20 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("expired", e.edit.call_args.args[0])
         self.assertNotIn("Sky", bot.score_view(-100))
 
-    async def test_gifs_and_consent(self):
+    async def test_captions_and_consent(self):
         for action in bot.MOTION:
-            path = Path(await bot.pick_media(action))
-            self.assertIn(path.suffix, (".gif", ".mp4", ".webm"))
-            self.assertTrue((path.parent / "aviku.gif").read_bytes().startswith(b"GIF8"))
+            self.assertIn("/"+action, bot.reaction_caption(action))
+            for line in bot.MOTION[action][2]:
+                self.assertIn("{a}", line)
+                self.assertIn("{b}", line)
+            with patch.object(bot, "pick_media", AsyncMock(return_value=None)):
+                event = AsyncMock()
+                await bot.preview(event, action)
+                self.assertIn("/"+action, event.reply.call_args.args[0])
         record = dict(requester_id=11, target_id=22, action="hug", requester_name="Jay", target_name="Sky")
         bot.pending_perms[-100,7] = record
         bot.pending_perms[-200,7] = record.copy()
-        with patch.object(bot, "client", AsyncMock()) as client:
+        with patch.object(bot, "client", AsyncMock()) as client, patch.object(bot, "pick_media", AsyncMock(return_value="legacy.mp4")):
             e = self.event(b"yes", b"11", b"22", b"hug")
             e.sender_id = 999
             await bot.cb_permission(e)
