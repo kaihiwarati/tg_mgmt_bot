@@ -20,7 +20,8 @@ load_dotenv()
 
 import aiohttp
 from telethon.errors import MessageNotModifiedError
-from telethon import TelegramClient, events, Button
+from telethon import TelegramClient, events
+from aviku_ui import Button, install, lettering
 from telethon.tl.types import Channel, Chat, ChatBannedRights, ChatAdminRights
 from telethon.tl.functions.channels import EditBannedRequest, EditAdminRequest
 from telethon.tl.functions.messages import EditChatDefaultBannedRightsRequest
@@ -47,6 +48,7 @@ DB_PATH = DATA_DIR / "bot.db"
 
 SESSION = "bot_session" if BOT_TOKEN else "session"
 client = TelegramClient(SESSION, API_ID, API_HASH)
+install(client)
 
 
 def command(*, pattern, func=None):
@@ -118,9 +120,9 @@ def info(heading: str, fields: list[tuple[str, str]] | None = None) -> str:
 
 
 def action_line(icon: str, actor: str, verb: str, target: str = "") -> str:
-    if target:
-        return f"{icon} **{actor}** {verb} **{target}**"
-    return f"{icon} **{actor}** {verb}"
+    title = lettering(verb.title() if target else "Moderation")
+    result = f"{icon}  {title}\n\n🛡 **Action Details**\n• Admin: **{actor}**"
+    return result + (f"\n• Member: **{target}**" if target else f"\n• Action: {verb}")
 
 
 def stats_panel(icon: str, heading: str, fields: list[tuple[str, str]]) -> str:
@@ -960,7 +962,7 @@ def caption_card(icon, title, body, theme="hug"):
 
 def invite_card(icon, title, sender, recipient, theme):
     return caption_card(icon, title,
-                        f"{sender}  →  {recipient}\n\n"
+                        f"💌 **Request Details**\n• {sender}  →  {recipient}\n\n"
                         f"__Only the recipient can answer.__\n"
                         f"⏳  **{PERMISSION_TIMEOUT}s**  ·  Accept or decline below", theme)
 
@@ -1025,7 +1027,7 @@ def reaction_buttons():
 async def preview(event, action):
     caption = reaction_caption(action)
     if not await send_media_reply(event, action, caption):
-        await styled_send(event.reply, caption)
+        await styled_send(event.reply, caption, buttons=reaction_keys(action))
 
 
 @client.on(command(pattern=r"^/reactions(?:@\w+)?$"))
@@ -1049,12 +1051,18 @@ async def pick_media(category: str) -> str | None:
     return await nekos_fetch(endpoint) if endpoint else None
 
 
+def reaction_keys(action):
+    if action in MOTION or action in NEKOS_FUN or action in DIRECT_CUSTOM_VERBS or action in SELF_ACTIONS:
+        return [[tap("Reactions", "reactions"), tap("Close", "close")]]
+    return None
+
+
 async def send_media_reply(event, category: str, caption: str = "") -> bool:
     media = await pick_media(category)
     if not media:
         return False
     try:
-        await styled_send(event.reply, caption or None, file=media, supports_streaming=media.endswith(".mp4"))
+        await styled_send(event.reply, caption or None, file=media, supports_streaming=media.endswith(".mp4"), buttons=reaction_keys(category))
         return True
     except Exception as exc:
         log(f"[reaction {category}] {type(exc).__name__}")
@@ -1207,6 +1215,7 @@ HELP_PAGES = {
         "/music — Voice chat player",
         "/play — Reply to audio",
         "/queue /pause /resume /skip /end",
+        "/loop /shuffle — Repeat or mix",
         "/games — Open the arcade",
         "/math — Quick Math",
         "/scramble — Word Scramble",
@@ -1684,6 +1693,8 @@ async def cb_menu(event):
     elif action in ("dir:0", "dir:1"):
         text, buttons = directory(int(action[-1]))
     elif action == "close":
+        if getattr(event, "is_group", False) and not await is_admin(chat, event.sender_id):
+            return await event.answer("Only admins can close a shared panel.", alert=True)
         text, buttons = "🌙 **Menu closed**  ·  Open again anytime.", [[Button.inline("↻ Open menu", b"start_back")]]
     elif action == "mine":
         if chat < 0:
@@ -2347,6 +2358,33 @@ async def cmd_kick(event):
         await event.reply(error("Failed", str(e)))
 
 
+def mute_buttons(uid):
+    return [[Button.inline("🔊 Unmute", f"restore:{uid}".encode()), tap("Settings", "admin")]]
+
+
+@client.on(events.CallbackQuery(data=re.compile(rb"^restore:(\d+)$")))
+async def restore_voice(event):
+    if not await is_admin(event.chat_id, event.sender_id):
+        return await event.answer("Only admins can unmute members.", alert=True)
+    uid = int(event.pattern_match.group(1))
+    from telethon.tl.functions.channels import GetParticipantRequest
+    try:
+        participant = (await client(GetParticipantRequest(event.chat_id, uid))).participant
+        rights = getattr(participant, "banned_rights", None)
+        if not rights or rights.view_messages or not rights.send_messages:
+            return await event.answer("No active mute to remove.", alert=True)
+        rights.send_messages = False
+        if hasattr(rights, "send_plain"):
+            rights.send_plain = False
+        await client(EditBannedRequest(event.chat_id, uid, rights))
+    except Exception:
+        return await event.answer("Could not unmute. Check my permissions.", alert=True)
+    await event.answer("Unmuted")
+    sender = await event.get_sender()
+    await event.edit(action_line("🔊", sender.first_name, "unmuted", str(uid)), buttons=None)
+    await log_action("Unmute", sender, str(uid))
+
+
 @client.on(command(pattern=r"^/mute(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_mute(event):
     if not await require_admin(event):
@@ -2361,7 +2399,7 @@ async def cmd_mute(event):
         sender = await event.get_sender()
         await _send(event,
                     action_line("🔇", sender.first_name, "muted", name)
-                    + f"\n\n*{flavor('mute')}*")
+                    + f"\n\n__{flavor('mute')}__", buttons=mute_buttons(uid))
     except Exception as e:
         await event.reply(error("Failed", str(e)))
 
@@ -2385,7 +2423,7 @@ async def cmd_tmute(event):
         await apply_mute(chat_id, uid, until=until)
         await log_action("TMute", await event.get_sender(), name, extra=f"for {tstr}")
         sender = await event.get_sender()
-        await _send(event, action_line("🔇", sender.first_name, f"muted {name} for {tstr}"))
+        await _send(event, action_line("🔇", sender.first_name, "muted", name) + f"\n• Duration: {tstr}", buttons=mute_buttons(uid))
     except Exception as e:
         await event.reply(error("Failed", str(e)))
 
@@ -2454,6 +2492,8 @@ async def cmd_unmute(event):
 
 @client.on(events.CallbackQuery(data=re.compile(rb"^unban:(\d+)$")))
 async def cb_unban(event):
+    if not await is_admin(event.chat_id, event.sender_id):
+        return await event.answer("Only admins can unban members.", alert=True)
     uid = int(event.pattern_match.group(1))
     try:
         await apply_unmute(event.chat_id, uid)
@@ -3141,7 +3181,7 @@ async def cb_permission(event):
     media = await pick_media(action)
     if media:
         try:
-            await styled_send(client.send_file, event.chat_id, media, caption=caption,
+            await styled_send(client.send_file, event.chat_id, media, caption=caption, buttons=reaction_keys(action),
                                    supports_streaming=media.endswith(".mp4"))
         except Exception as exc:
             log(f"[accepted reaction] {type(exc).__name__}")
@@ -3151,7 +3191,7 @@ async def cb_permission(event):
             except Exception:
                 await styled_send(event.edit, caption_card("💗", "Request accepted", f"{actor}  ♡  {target}"), buttons=None)
             return
-    await styled_send(event.edit, caption, buttons=None)
+    await styled_send(event.edit, caption, buttons=reaction_keys(action))
 
 
 @client.on(events.CallbackQuery(data=re.compile(rb"^fam:(\w+):(yes|no):(\d+):(\d+)$")))
@@ -3315,7 +3355,7 @@ async def cmd_direct_custom(event):
     if action not in MOTION:
         caption = caption_card(icon, action.title(), caption.removeprefix(icon).removesuffix(icon).strip())
     if not await send_media_reply(event, action, caption):
-        await styled_send(event.reply, caption)
+        await styled_send(event.reply, caption, buttons=reaction_keys(action))
 
 
 # ═══════════════════════════════════════════════════════════
@@ -3352,7 +3392,7 @@ async def cmd_self_fun(event):
     if action not in MOTION:
         caption = caption_card("✨", action.title(), caption.strip("✨ "))
     if not await send_media_reply(event, action, caption):
-        await styled_send(event.reply, caption)
+        await styled_send(event.reply, caption, buttons=reaction_keys(action))
 
 
 # ═══════════════════════════════════════════════════════════
@@ -3425,7 +3465,7 @@ async def cmd_nekos_fun(event):
     if action not in MOTION:
         caption = caption_card("✨", action.title(), caption.strip("✨ "))
     if not await send_media_reply(event, action, caption):
-        await styled_send(event.reply, caption)
+        await styled_send(event.reply, caption, buttons=reaction_keys(action))
 
 
 # ═══════════════════════════════════════════════════════════
