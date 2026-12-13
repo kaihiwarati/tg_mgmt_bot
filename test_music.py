@@ -103,3 +103,21 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         reason = youtube_error(b"Sign in to confirm you are not a bot. private-data")
         self.assertIn("sign-in", reason)
         self.assertNotIn("private-data", reason)
+
+    async def test_saved_track(self):
+        import tempfile
+        from unittest.mock import patch
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, patch("voice_player.youtube", AsyncMock()) as search:
+            p = self.p
+            p.library = Path(tmp) / "music"
+            audio = Path(tmp) / "sample.ogg"
+            audio.write_bytes(b"sound")
+            p.prepare = AsyncMock(return_value=("Title", audio))
+            await p.save(None, "Some Title")
+            p.encode = AsyncMock(return_value=("Saved", Mock()))
+            p.play = AsyncMock()
+            await p.control(-5, "play", NS(raw_text="/play some  title"))
+            search.assert_not_called()
+            p.encode.assert_awaited_once_with(b"sound", "Saved · Some Title")
+            self.assertEqual(p.saved_path("../escape").parent, p.library)
