@@ -51,7 +51,15 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         event = NS(get_reply_message=AsyncMock(return_value=msg))
         await self.p.control(-5, "play", event)
         path = self.p.tracks[0][1]
-        self.assertEqual(path.read_bytes()[:4], b"OggS")
+        self.assertEqual(path.stat().st_size, 96000)
+        from ntgcalls import MediaSource
+        stream = self.p.calls.play.call_args.args[1].microphone
+        self.assertEqual(stream.media_source, MediaSource.FILE)
+        self.assertEqual((stream.parameters.bitrate, stream.parameters.channels), (48000, 1))
+        _, archive = await self.p.prepare(msg, archive=True)
+        self.assertEqual(archive.read_bytes()[:4], b"OggS")
+        from voice_player import duration
+        self.assertEqual(duration(path), 1)
         self.p.calls.play.assert_awaited_once()
         self.assertFalse(self.p.calls.play.call_args.kwargs["config"].auto_start)
         await self.p.advance(-5)
