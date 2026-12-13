@@ -1,0 +1,88 @@
+"""Offline regression checks for the Telegram command handlers."""
+import re
+import sqlite3
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from test_guardian import bot
+
+
+class CommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        self.enterContext(patch.multiple(bot, conn=db, cur=db.cursor(),
+                                         is_admin=AsyncMock(return_value=True)))
+        bot.init_db()
+
+    def event(self, *args):
+        match = Mock()
+        match.group.side_effect = lambda n: args[n - 1]
+        return SimpleNamespace(chat_id=-100, sender_id=4, message_id=10,
+                               pattern_match=match, is_reply=False,
+                               message=SimpleNamespace(entities=[], message="hello"),
+                               is_group=True, reply=AsyncMock(), edit=AsyncMock(),
+                               answer=AsyncMock(), get_sender=AsyncMock(
+                                   return_value=SimpleNamespace(first_name="Test", id=4)))
+
+    async def test_upgrade_and_filter_lifecycle(self):
+        bot.conn.executescript("""
+            DROP TABLE filters;
+            CREATE TABLE filters(chat_id INTEGER,key TEXT,value TEXT,PRIMARY KEY(chat_id,key));
+            INSERT INTO filters VALUES(-100,'old','kept');
+            DROP TABLE wyr_votes;
+            CREATE TABLE wyr_votes(msg_id INTEGER,chat_id INTEGER,user_id INTEGER,
+                                   choice TEXT,PRIMARY KEY(msg_id,user_id));
+            INSERT INTO wyr_votes VALUES(10,-100,4,'A');
+        """)
+        bot.init_db()
+        bot.init_db()
+        self.assertEqual(bot.cur.execute("SELECT text FROM filters WHERE keyword='old'").fetchone()[0], "kept")
+        self.assertEqual(bot.cur.execute("SELECT choice FROM wyr_votes").fetchone()[0], "A")
+        await bot.cmd_filter(self.event("Hello", "Welcome"))
+        e = self.event()
+        await bot.cmd_filters(e)
+        self.assertIn("hello", e.reply.call_args.args[0])
+        await bot.message_handler(e)
+        e.reply.assert_awaited_with("Welcome")
+        await bot.cmd_stop_filter(self.event("hello"))
+        self.assertEqual(bot.cur.execute("SELECT count(*) FROM filters").fetchone()[0], 1)
+
+    async def test_chat_scoped_votes(self):
+        for chat, choice in [(-100, b"A"), (-200, b"B"), (-100, b"B")]:
+            e = self.event(choice)
+            e.chat_id = chat
+            bot.set_setting(chat, "wyr_opts_10", "first|second")
+            await bot.cb_wyr(e)
+            self.assertIn("Voted: 1", e.edit.call_args.args[0])
+        self.assertEqual(bot.cur.execute("SELECT count(*) FROM wyr_votes").fetchone()[0], 2)
+        expired = self.event(b"A")
+        expired.message_id = 99
+        await bot.cb_wyr(expired)
+        self.assertEqual(bot.cur.execute("SELECT count(*) FROM wyr_votes").fetchone()[0], 2)
+
+    async def test_tmute_target_and_bounds(self):
+        client = AsyncMock()
+        client.get_entity.return_value = SimpleNamespace(id=42, first_name="Other")
+        with patch.object(bot, "client", client), patch.object(bot, "apply_mute", AsyncMock()) as mute, \
+                patch.object(bot, "log_action", AsyncMock()):
+            client.iter_participants = Mock(return_value=AsyncMock())
+            for duration in ("1s", "366d", "10m"):
+                e = self.event(duration, "@other")
+                e.message.message = f"/tmute {duration} @other"
+                await bot.cmd_tmute(e)
+            mute.assert_awaited_once()
+            self.assertEqual(mute.call_args.args, (-100, 42))
+
+    def test_all_help_topics_fit(self):
+        commands = set()
+        for page, (_, lines) in bot.HELP_PAGES.items():
+            commands.update(re.findall(r'(?<!\w)/([a-z_]+)', " ".join(lines)))
+            self.assertLess(len(bot.help_page_text(page).encode("utf-16-le")), 2048)
+        self.assertGreaterEqual(len(commands), 101)
+
+
+if __name__ == "__main__":
+    unittest.main()
