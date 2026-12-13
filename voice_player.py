@@ -345,18 +345,39 @@ class Player:
 
     async def find_song(self, query, event, generation):
         query = valid_query(query)
-        if time.monotonic() >= self.retry_youtube:
-            await event.reply("🔎  Searching YouTube…", parse_mode=None)
-            try:
-                return await youtube(query)
-            except PlayerNotice as exc:
-                print("Music search:", str(exc))
-                if isinstance(exc, SignInRequired):
-                    self.retry_youtube = time.monotonic() + 900
-        if generation != self.generation:
-            raise PlayerNotice("Search cancelled.")
-        await event.reply("🎧  Checking SoundCloud for a full track…", parse_mode=None)
-        return await soundcloud(query)
+        if time.monotonic() < self.retry_youtube:
+            await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
+            return await soundcloud(query)
+
+        await event.reply("🩷  Searching for a full track…", parse_mode=None)
+        yt = asyncio.create_task(youtube(query))
+        tasks = [yt]
+        try:
+            # Give YouTube a short head start, then accept the first full track.
+            done, _ = await asyncio.wait(tasks, timeout=1.5)
+            pending = set(tasks)
+            while pending:
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    pending.remove(task)
+                    try:
+                        return task.result()
+                    except PlayerNotice as exc:
+                        if task is yt and isinstance(exc, SignInRequired):
+                            self.retry_youtube = time.monotonic() + 900
+                        if len(tasks) == 2 and not pending:
+                            raise
+                if len(tasks) == 1:
+                    tasks.append(asyncio.create_task(soundcloud(query)))
+                    pending.add(tasks[-1])
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def control(self, chat, action, event):
         found = None
