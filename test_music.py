@@ -79,6 +79,22 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         p.play.assert_awaited_once_with(-5)
         self.assertEqual([t[0] for t in p.tracks], ["First", "Second"])
 
+    async def test_slow_youtube_does_not_block_match(self):
+        import asyncio
+        from unittest.mock import patch
+        stopped = asyncio.Event()
+        async def slow(query):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        with patch("voice_player.youtube", slow), patch("voice_player.soundcloud",
+                AsyncMock(return_value=(b"track", "SoundCloud · Song"))):
+            result = await asyncio.wait_for(self.p.find_song("Song", NS(reply=AsyncMock()),
+                                            self.p.generation), 4)
+        self.assertEqual(result[0], b"track")
+        self.assertTrue(stopped.is_set())
+
     async def test_cancel_search(self):
         from unittest.mock import patch
         async def slow(query):
