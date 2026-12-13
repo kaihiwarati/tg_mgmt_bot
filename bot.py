@@ -921,12 +921,24 @@ async def nekos_fetch(endpoint: str) -> str | None:
 
 
 MOTION = {
-    "kiss": ("💋", "blows a kiss to"),
-    "hug": ("🫂", "gives a big hug to"),
-    "cuddle": ("🌙", "snuggles up with"),
-    "dance": ("🪩", "hits the dance floor with"),
-    "kill": ("💥", "scores a cartoon K.O. against"),
+    "kiss": ("💋", ("A little lipstick on the envelope. No return address.", "Catch it before it floats away ♡"),
+             ("{a} blows {b} a kiss. Perfect landing, right on the cheek.", "{a} leaves a kiss on {b}’s forehead and forgets what they were saying.")),
+    "hug": ("🫂", ("One spare hug. No explanation needed.", "Leave the heavy stuff by the door. Arms are open."),
+            ("{a} hugs {b} until their shoulders finally drop.", "{a} gives {b} a three-second hug. Both lose count.")),
+    "cuddle": ("🌙", ("Blanket fort open. Bring snacks.", "Rain on the window, warm socks, one empty spot."),
+               ("{a} pulls {b} under the blanket. The movie watches itself.", "{a} cuddles up to {b}. Nobody’s getting up for the remote.")),
+    "dance": ("🪩", ("The kitchen floor is a disco until the kettle boils.", "One good song and suddenly the socks are dancing."),
+              ("{a} spins {b} a beat too early. They call it choreography.", "{a} and {b} miss the same step and invent a new one.")),
+    "kill": ("💥", ("One heart left. Boss music starts.", "Checkpoint saved. Cue the dramatic slow motion."),
+             ("{a} lands a cartoon K.O. on {b}. Respawn in 3… 2… 1…", "{a} wins this round. {b} is already tapping rematch.")),
 }
+
+
+def reaction_caption(action, actor=None, target=None):
+    icon, solo, shared = MOTION[action]
+    if actor is None:
+        return f"{icon} {random.choice(solo)}\n\nReply with /{action} to someone in a group."
+    return f"{icon} {random.choice(shared).format(a=actor, b=target)}"
 
 
 def reaction_buttons():
@@ -935,7 +947,7 @@ def reaction_buttons():
 
 
 async def preview(event, action):
-    caption = f"{MOTION[action][0]} **{action.title()}**  ·  Aviku reactions\nReply with /{action} in a group to use it."
+    caption = reaction_caption(action)
     if not await send_media_reply(event, action, caption):
         await event.reply(caption)
 
@@ -1088,7 +1100,7 @@ HELP_PAGES = {
         "/off — Disable greetings",
     ]),
     9: ("🎲 Fun", [
-        "/reactions — Preview GIFs",
+        "/reactions — Preview reactions",
         "Consent: /hug /kiss /sex",
         "         /dance /cuddle",
         "Direct: /bite /lick /kill",
@@ -1583,7 +1595,7 @@ async def cb_menu(event):
     if action == "scores":
         text, buttons, parse = score_view(chat), game_buttons(), None
     elif action == "reactions":
-        text = "🎬 **Reaction studio**\n\nPreview a loop below. Reply to someone with /hug or /kiss to send a request."
+        text = "🎬 **Reaction studio**\n\nPick a reaction below. Reply to someone with /hug or /kiss to send a request."
         buttons = reaction_buttons()
     elif action in ("board", "day", "all"):
         text, buttons = ranking_view(chat, action)
@@ -3050,10 +3062,9 @@ async def cb_permission(event):
         await event.answer("Declined")
         return await event.edit("💌 Request declined.", buttons=None)
     await event.answer("Accepted 💖")
-    icon, verb = MOTION.get(action, ("💕", "shares a moment with"))
     actor = mention(requester_id, info_["requester_name"])
     target = mention(target_id, info_["target_name"])
-    caption = f"{icon} {actor} {verb} {target}"
+    caption = reaction_caption(action, actor, target) if action in MOTION else f"💕 {actor} shares a moment with {target}"
     media = await pick_media(action)
     if media:
         try:
@@ -3237,8 +3248,8 @@ async def cmd_direct_custom(event):
     if action == "kill":
         if not target:
             return await preview(event, action)
-        icon, with_target_verb = MOTION[action]
-    if target:
+        caption = reaction_caption(action, f"**{sender.first_name}**", f"**{target}**")
+    elif target:
         caption = f"{icon} **{sender.first_name}** {with_target_verb} **{target}** {icon}"
     else:
         caption = f"{icon} **{sender.first_name}** {no_target_verb} {icon}"
