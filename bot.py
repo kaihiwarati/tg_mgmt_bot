@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import aiohttp
+from telethon.errors import MessageNotModifiedError
 from telethon import TelegramClient, events, Button
 from telethon.tl.types import Channel, Chat, ChatBannedRights, ChatAdminRights
 from telethon.tl.functions.channels import EditBannedRequest, EditAdminRequest
@@ -1001,6 +1002,7 @@ def parse_time(s: str):
 HELP_PAGES = {
     1: ("🟢 Basic", [
         "/start — Greet",
+        "/menu — Interactive controls",
         "/help [keyword] — Search commands",
         "/id — Show IDs",
         "/uptime — Bot uptime",
@@ -1175,7 +1177,16 @@ def find_commands(query):
 
 
 def help_page_buttons(page: int):
-    return [
+    actions = {
+        3: [tap("🛡 Group settings", "admin")],
+        7: [tap("⚠️ Warning limit", "warn")],
+        8: [tap("👋 Greetings", "greet")],
+        11: [tap("🎮 Play now", "games")],
+        12: [tap("🔥 My streak", "streak"), tap("🏆 Leaderboard", "board")],
+        13: [tap("👤 My profile", "profile")],
+        14: [tap("📊 Group activity", "activity")],
+    }
+    return ([actions[page]] if page in actions else []) + [
         [Button.inline("‹ Prev", f"help:{page-1}".encode()),
          Button.inline("All topics", b"topics"),
          Button.inline("Next ›", f"help:{page+1}".encode())],
@@ -1186,19 +1197,167 @@ def help_page_buttons(page: int):
 def start_hero(name: str) -> str:
     return (
         f"👋 **Welcome to {BOT_NAME}, {name}!**\n\n"
-        "🔥 Build a daily /streak and meet your group with /profile.\n"
-        "🎮 Start a round of /wyr or try /truth.\n\n"
-        "🛡 Admins · /dashboard for group settings\n"
-        "🔎 Search commands · /help mute"
+        "Play a round, check your progress or manage this group.\n"
+        "Your personal stats open privately.\n\n"
+        "Use /menu anytime or search with `/help mute`."
     )
+
+
+def tap(label, action):
+    return Button.inline(label, ("ui:" + action).encode())
+
+
+def home_row():
+    return [Button.inline("⌂ Home", b"start_back"), Button.inline("📚 Commands", b"topics")]
 
 
 def start_buttons():
     return [
-        [Button.inline("📚 All commands", b"topics"), Button.inline("🆔 My ID", b"myid")],
-        [Button.inline("🎮 Games", b"help:11"), Button.inline("🔥 Streaks", b"help:12")],
-        [Button.inline("👪 Profile & family", b"help:13"), Button.inline("🛡 Admin guide", b"help:3")],
+        [tap("🎮 Play", "games"), tap("🏆 Leaderboard", "board")],
+        [tap("👤 My profile", "profile"), tap("🔥 My streak", "streak")],
+        [tap("🛡 Group settings", "admin"), Button.inline("🆔 My ID", b"myid")],
+        [Button.inline("📚 All commands", b"topics")],
     ]
+
+
+def game_buttons():
+    return [
+        [tap("🤔 Truth", "truth"), tap("😈 Dare", "dare")],
+        [tap("🗳 Start a Would You Rather poll", "poll")],
+        home_row(),
+    ]
+
+
+def progress_card(chat, uid, name, profile):
+    row = get_streak(chat, uid)
+    today = row["today_count"] if row and row["last_counted"] == _today_str() else 0
+    days = row["current"] if row and row["last_streak_day"] in (_today_str(), _yesterday_str()) else 0
+    filled = min(10, today * 10 // STREAK_THRESHOLD)
+    bar = "▰" * filled + "▱" * (10 - filled)
+    lines = [get_display_name(uid, name)[:32]]
+    if profile:
+        lines += [f"💬 {get_total_messages(chat, uid)} messages here",
+                  f"🤝 {len(get_friends(uid))} friends · {len(get_children(uid))} children"]
+    lines += [f"🔥 {days} days · Best {row['longest'] if row else 0}",
+              f"{bar}  {today}/{STREAK_THRESHOLD} today"]
+    if chat > 0:
+        lines.append("Open in a group to track activity.")
+    return "\n".join(lines)
+
+
+def leaderboard(chat):
+    rows = cur.execute("""
+        SELECT name, current FROM streaks WHERE chat_id=? AND current>0
+        AND last_streak_day IN (?, ?) ORDER BY current DESC, longest DESC, user_id LIMIT 8
+    """, (chat, _today_str(), _yesterday_str())).fetchall()
+    lines = ["🏆  Active streaks", ""]
+    for i, row in enumerate(rows):
+        medal = ("🥇", "🥈", "🥉")[i] if i < 3 else f"{i+1}."
+        name = " ".join((row["name"] or "Member").split())[:24]
+        lines.append(f"{medal} {name} · {row['current']} days")
+    if not rows:
+        lines.append(f"Send {STREAK_THRESHOLD} messages in a group in one UTC day to start a streak.")
+    return "\n".join(lines)
+
+
+def dashboard_view(chat):
+    limit = get_setting(chat, "antiflood")
+    flood = f"{limit} / 10s" if limit else "Off"
+    raid = "On" if get_setting(chat, "antiraid") else "Off"
+    greetings = get_setting(chat, "greetings", "on")
+    text = (f"🛡 **Group settings**\n\nAnti-flood · {flood}\nJoin alerts · {raid}\n"
+            f"Warning limit · {warn_limit(chat)}\nGreetings · {greetings}\n\n"
+            "Choose a setting to see its options. Only admins can make changes.")
+    return text, [
+        [tap(f"🌊 Flood · {flood}", "flood"), tap(f"🚨 Alerts · {raid}", "raid")],
+        [tap(f"⚠️ Warns · {warn_limit(chat)}", "warn"), tap(f"👋 Greet · {greetings}", "greet")],
+        [tap("📊 Activity", "activity"), Button.inline("🔎 Filter guide", b"help:5")],
+        home_row(),
+    ]
+
+
+OPTIONS = {
+    "flood": ("antiflood", "🌊 Anti-flood", "Messages in 10 seconds before a 10-minute mute.", ("off", "5", "8", "12")),
+    "raid": ("antiraid", "🚨 Join alerts", "Alert the group after 5 distinct joins in 60 seconds. No bans.", ("off", "on")),
+    "warn": ("warn_limit", "⚠️ Warning limit", "Warnings before a member is muted.", ("2", "3", "5", "10")),
+    "greet": ("greetings", "👋 Greetings", "Use saved welcome and goodbye messages.", ("off", "on")),
+}
+
+
+def admin_view(chat, action):
+    if action == "admin":
+        return dashboard_view(chat)
+    back = [tap("‹ Group settings", "admin")]
+    if action == "activity":
+        users, messages = cur.execute(
+            "SELECT COUNT(*), COALESCE(SUM(total_messages),0) FROM user_stats WHERE chat_id=?",
+            (chat,)).fetchone()
+        return f"📊 **Group activity**\n\n{users} tracked members · {messages} messages", [back]
+    key, title, hint, values = OPTIONS[action]
+    choices = [tap(value.title(), f"set:{action}:{value}") for value in values]
+    return f"**{title}**\n\n{hint}\n\nTap a value to apply it.", [choices, back]
+
+
+def apply_option(chat, action, value):
+    key, _, _, values = OPTIONS[action]
+    if value not in values:
+        raise ValueError("Invalid setting")
+    if value == "off" and action in ("flood", "raid"):
+        del_setting(chat, key)
+        if action == "raid":
+            _join_windows.pop(chat, None)
+    else:
+        set_setting(chat, key, "1" if action == "raid" else value)
+
+
+@client.on(events.CallbackQuery(data=re.compile(rb"^ui:([a-z0-9:]+)$")))
+async def cb_menu(event):
+    action = event.pattern_match.group(1).decode()
+    chat = event.chat_id
+    if action in ("profile", "streak"):
+        sender = await event.get_sender()
+        name = getattr(sender, "first_name", None) or "Member"
+        card = progress_card(chat, event.sender_id, name, action == "profile")
+        return await event.answer(card, alert=True)
+    if action == "poll":
+        await event.answer()
+        return await cmd_wyr(event)
+    parse = "md"
+    notice = None
+    if action == "board":
+        text, parse = leaderboard(chat), None
+        buttons = [[tap("🔥 My streak", "streak")], home_row()]
+    elif action in ("games", "truth", "dare"):
+        text = "🎮 **Game night**\n\nPick a prompt or start a poll everyone can vote in."
+        if action != "games":
+            title, pool = ("🤔 Truth", TRUTH_POOL) if action == "truth" else ("😈 Dare", DARE_POOL)
+            text = f"**{title}**\n\n{random.choice(pool)}"
+        buttons = game_buttons()
+    else:
+        if not event.is_group:
+            return await event.answer("Open /menu in a group you manage.", alert=True)
+        if not await is_admin(chat, event.sender_id):
+            return await event.answer("Only group admins can use these controls.", alert=True)
+        if action.startswith("set:"):
+            parts = action.split(":")
+            if len(parts) != 3 or parts[1] not in OPTIONS or parts[2] not in OPTIONS[parts[1]][3]:
+                return await event.answer("Invalid option.", alert=True)
+            apply_option(chat, parts[1], parts[2])
+            notice, action = "Saved", "admin"
+        if action not in OPTIONS and action not in ("admin", "activity"):
+            return await event.answer("Open /menu for current options.")
+        text, buttons = admin_view(chat, action)
+    await event.answer(notice)
+    try:
+        await event.edit(text, buttons=buttons, parse_mode=parse)
+    except MessageNotModifiedError:
+        pass
+
+
+@client.on(events.NewMessage(pattern=r"^/menu(?:@\w+)?$"))
+async def cmd_menu(event):
+    sender = await event.get_sender()
+    await event.reply(start_hero(getattr(sender, "first_name", None) or "friend"), buttons=start_buttons())
 
 
 @client.on(events.CallbackQuery(data=b"topics"))
@@ -1214,18 +1373,8 @@ async def cmd_dashboard(event):
         return await event.reply("Use /dashboard in a group you manage.")
     if not await require_admin(event):
         return
-    chat = event.chat_id
-    limit = get_setting(chat, "antiflood")
-    flood = f"{limit} messages in 10s" if limit else "Off"
-    raid = "On" if get_setting(chat, "antiraid") else "Off"
-    greetings = get_setting(chat, "greetings", "on")
-    await event.reply(
-        f"🛡 **Group settings**\n\n"
-        f"Anti-flood · {flood}\nJoin alerts · {raid}\n"
-        f"Warning limit · {warn_limit(chat)}\nGreetings · {greetings}\n\n"
-        "Use /antiflood, /antiraid or /setwarns to adjust settings.",
-        buttons=topic_buttons([3, 7, 8, 5]),
-    )
+    text, buttons = dashboard_view(event.chat_id)
+    await event.reply(text, buttons=buttons)
 
 
 @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
@@ -1788,7 +1937,7 @@ async def _ban_like(event, flavor_key: str, label: str, icon: str):
         sender = await event.get_sender()
         buttons = [[Button.inline("🌙 Unban", f"unban:{uid}".encode())]]
         await _send(event,
-                    action_line(icon, sender.first_name, f"{label.lower()}ed", name)
+                    action_line(icon, sender.first_name, "banned" if label.lower() == "ban" else f"{label.lower()}ed", name)
                     + f"\n\n*{flavor(flavor_key)}*",
                     buttons=buttons)
     except Exception as e:
@@ -3554,7 +3703,7 @@ async def _send_game(event, icon: str, label: str, pool: list):
     else:
         out = f"{icon} **{label}**\n\n  {BULLET} {question}"
 
-    await event.reply(out)
+    await event.reply(out, buttons=game_buttons())
 
 
 @client.on(events.NewMessage(pattern=r"^/wyr(?:@\w+)?$"))
