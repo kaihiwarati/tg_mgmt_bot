@@ -181,6 +181,19 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await bot.cb_menu(e)
         e.edit.assert_awaited_once()
 
+    async def test_exclude_bot_replies(self):
+        with patch.object(bot, "BOT_ID", 44):
+            bot.increment_messages(-100, 44)
+            bot.cur.execute("INSERT INTO streaks(chat_id,user_id,name,today_count,last_counted) VALUES (?,?,?,1,?)",
+                            (-100, 44, "Aviku", bot._today_str()))
+            for mode in ("day", "all"):
+                self.assertNotIn("Aviku", bot.ranking_view(-100, mode)[0])
+            self.assertIn("0 active", bot.start_hero("Kai", -100))
+            e = self.event()
+            e.get_sender.return_value.bot = True
+            await bot.message_handler(e)
+            self.assertEqual(bot.get_total_messages(-100, e.sender_id), 0)
+
     def test_rankings_do_not_mix_chats(self):
         for chat, uid, name in [(-100, 4, "Blue"), (-200, 5, "Red")]:
             bot.increment_messages(chat, uid)
