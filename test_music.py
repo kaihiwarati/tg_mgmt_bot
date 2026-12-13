@@ -1,0 +1,58 @@
+import asyncio
+import io
+import shutil
+import unittest
+import wave
+from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace as NS
+from voice_player import Player, PlayerNotice, register
+from telethon import events
+
+
+class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.p = Player()
+        self.p.chat = "-5"
+        self.p.calls = AsyncMock()
+
+    async def test_transport(self):
+        p = self.p
+        p.tracks = [("one", Mock()), ("two", Mock())]
+        await p.control(-5, "pause", None)
+        self.assertTrue(p.paused)
+        await p.control(-5, "resume", None)
+        self.assertFalse(p.paused)
+        p.play = AsyncMock()
+        await p.control(-5, "skip", None)
+        self.assertEqual(p.tracks[0][0], "two")
+        p.play.assert_awaited_once()
+        await p.control(-5, "end", None)
+        self.assertFalse(p.tracks)
+        p.calls.leave_call.assert_awaited_once_with(-5)
+
+    async def test_guards(self):
+        with self.assertRaises(PlayerNotice):
+            await self.p.prepare(None)
+        with self.assertRaises(PlayerNotice):
+            await self.p.prepare(NS(audio=True, file=NS(size=21000000)))
+        self.assertIn("offline", self.p.panel(-6)[0])
+        self.p.tracks = [("x", None)] * 8
+        with self.assertRaises(PlayerNotice):
+            await self.p.control(-5, "play", None)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    async def test_audio(self):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setparams((1, 2, 48000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(96000))
+        msg = NS(audio=True, file=NS(size=len(buf.getvalue()), duration=1, title="track"),
+                 download_media=AsyncMock(return_value=buf.getvalue()))
+        event = NS(get_reply_message=AsyncMock(return_value=msg))
+        await self.p.control(-5, "play", event)
+        path = self.p.tracks[0][1]
+        self.assertEqual(path.read_bytes()[:4], b"OggS")
+        self.p.calls.play.assert_awaited_once()
+        self.assertFalse(self.p.calls.play.call_args.kwargs["config"].auto_start)
+        await self.p.advance(-5)
+        self.assertFalse(path.exists())
