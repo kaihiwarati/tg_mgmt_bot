@@ -1,0 +1,75 @@
+"""Offline checks for arcade rounds, reaction consent and command routing."""
+import sqlite3
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+
+from test_guardian import bot
+
+
+class PlayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        self.enterContext(patch.multiple(bot, conn=db, cur=db.cursor(), rounds={}, pending_perms={},
+                                         ASSETS_DIR=Path(__file__).parent / "assets"))
+        bot.init_db()
+
+    def event(self, *args):
+        match = Mock()
+        match.group.side_effect = lambda n: args[n-1]
+        return NS(chat_id=-100, message_id=7, sender_id=22, pattern_match=match,
+                  edit=AsyncMock(), answer=AsyncMock(), delete=AsyncMock(),
+                  reply=AsyncMock(return_value=NS(id=7)),
+                  get_sender=AsyncMock(return_value=NS(first_name="Sky")))
+
+    def test_routing(self):
+        cmd = bot.command(pattern=r"^/help(?:@\w+)?(?:\s+(.+))?$")
+        for prefix in "/.!":
+            self.assertEqual(cmd.pattern(prefix+"HELP mute").group(1), "mute")
+        self.assertFalse(cmd.func(NS(raw_text="/help@another_bot")))
+        self.assertTrue(cmd.func(NS(raw_text="/help@Avikuxbot")))
+
+    async def test_award_once(self):
+        for mode in bot.GAME_NAMES:
+            await bot.start_round(self.event(), mode)
+            _, token, _, _, _, answer = bot.rounds[(-100, 7)]
+            pick = (answer+1)%3 if mode == "rps" else answer
+            event = self.event(token.encode(), str(pick).encode())
+            await bot.play_round(event)
+            await bot.play_round(event)
+            event.edit.assert_awaited_once()
+        self.assertIn("3 pts / 3 rounds", bot.score_view(-100))
+        self.assertNotIn("Sky", bot.score_view(-200))
+
+    async def test_timeout_and_wrong_token(self):
+        bot.rounds[-100,7] = (0, "token", "math", "1+2", ["3"], 0)
+        await bot.play_round(self.event(b"other", b"0"))
+        self.assertIn((-100,7), bot.rounds)
+        e = self.event(b"token", b"0")
+        await bot.play_round(e)
+        self.assertIn("expired", e.edit.call_args.args[0])
+        self.assertNotIn("Sky", bot.score_view(-100))
+
+    async def test_gifs_and_consent(self):
+        for action in bot.MOTION:
+            path = Path(await bot.pick_media(action))
+            self.assertIn(path.suffix, (".gif", ".mp4", ".webm"))
+            self.assertTrue((path.parent / "aviku.gif").read_bytes().startswith(b"GIF8"))
+        record = dict(requester_id=11, target_id=22, action="hug", requester_name="Jay", target_name="Sky")
+        bot.pending_perms[-100,7] = record
+        bot.pending_perms[-200,7] = record.copy()
+        with patch.object(bot, "client", AsyncMock()) as client:
+            e = self.event(b"yes", b"11", b"22", b"hug")
+            e.sender_id = 999
+            await bot.cb_permission(e)
+            client.send_file.assert_not_called()
+            await bot.cb_permission(self.event(b"no", b"11", b"22", b"hug"))
+            client.send_file.assert_not_called()
+            e.chat_id, e.sender_id = -200, 22
+            await bot.cb_permission(e)
+            await bot.cb_permission(e)
+            client.send_file.assert_awaited_once()
+            self.assertEqual(client.send_file.call_args.args[0], -200)

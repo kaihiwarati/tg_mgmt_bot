@@ -6,6 +6,7 @@ Made For My Love
 """
 
 import asyncio
+import secrets
 import os
 import random
 import re
@@ -47,6 +48,21 @@ DB_PATH = DATA_DIR / "bot.db"
 SESSION = "bot_session" if BOT_TOKEN else "session"
 client = TelegramClient(SESSION, API_ID, API_HASH)
 
+
+def command(*, pattern, func=None):
+    """Keep the original capture groups for slash, dot and bang commands."""
+    matcher = re.compile(pattern.replace("^/", "^[/!.]", 1), re.I)
+    def addressed(event):
+        first = (event.raw_text or "").split(maxsplit=1)
+        if not first:
+            return False
+        _, _, username = first[0].partition("@")
+        if username and username.casefold() != BOT_USERNAME.casefold():
+            return False
+        return func(event) if func else True
+    return events.NewMessage(pattern=matcher, func=addressed)
+
+
 START_TIME = time.time()
 PERMISSION_TIMEOUT = 60
 
@@ -78,12 +94,12 @@ def mention(user_id: int, name: str) -> str:
 
 
 def success(heading: str, fields: list[tuple[str, str]] | None = None, flavor: str = "") -> str:
-    icon = random.choice(["✅", "🌟", "✨", "💫"])
+    icon = "✅"
     out = f"{icon} **{heading}**"
     if fields:
-        out += "\n\n" + "\n".join(f"  {BULLET} {k}: {v}" for k, v in fields)
+        out += "\n\n" + "\n".join(f"  {BULLET} **{k}** · {v}" for k, v in fields)
     if flavor:
-        out += f"\n\n*{flavor}*"
+        out += f"\n\n✨ {flavor}"
     return out
 
 
@@ -97,7 +113,7 @@ def error(heading: str, msg: str = "") -> str:
 def info(heading: str, fields: list[tuple[str, str]] | None = None) -> str:
     out = f"ℹ️ **{heading}**"
     if fields:
-        out += "\n\n" + "\n".join(f"  {BULLET} {k}: {v}" for k, v in fields)
+        out += "\n\n" + "\n".join(f"  {BULLET} **{k}** · {v}" for k, v in fields)
     return out
 
 
@@ -109,7 +125,7 @@ def action_line(icon: str, actor: str, verb: str, target: str = "") -> str:
 
 def stats_panel(icon: str, heading: str, fields: list[tuple[str, str]]) -> str:
     out = f"{icon} **{heading}**\n"
-    out += "\n" + "\n".join(f"  {BULLET} {k}: {v}" for k, v in fields)
+    out += "\n" + "\n".join(f"  {BULLET} **{k}** · {v}" for k, v in fields)
     return out
 
 
@@ -235,6 +251,10 @@ def init_db():
     cur.execute("DROP TABLE IF EXISTS user_profiles")
 
     cur.executescript("""
+    CREATE TABLE IF NOT EXISTS arcade_scores (
+        chat_id INTEGER, user_id INTEGER, name TEXT, wins INTEGER, plays INTEGER,
+        PRIMARY KEY(chat_id, user_id)
+    );
     CREATE TABLE IF NOT EXISTS settings (
         chat_id INTEGER, key TEXT, value TEXT,
         PRIMARY KEY (chat_id, key)
@@ -673,7 +693,7 @@ def name_taken(name: str, exclude_user_id: int = 0) -> bool:
 
 
 # Pending family proposals: msg_id -> {kind, requester_id, target_id, ...}
-pending_family: dict[int, dict] = {}
+pending_family: dict[tuple[int, int], dict] = {}
 
 
 async def send_family_proposal(event, kind: str, target_id: int, target_name: str):
@@ -753,7 +773,7 @@ async def send_family_proposal(event, kind: str, target_id: int, target_name: st
          Button.inline("❌ Decline", f"fam:{kind}:no:{sender_id}:{target_id}".encode())],
     ])
 
-    pending_family[sent.id] = {
+    pending_family[(event.chat_id, sent.id)] = {
         "kind": kind,
         "requester_id": sender_id,
         "requester_name": sender_name,
@@ -767,8 +787,8 @@ async def send_family_proposal(event, kind: str, target_id: int, target_name: st
 
 async def _expire_family(msg_id: int, chat_id: int):
     await asyncio.sleep(60)
-    if msg_id in pending_family:
-        info_ = pending_family.pop(msg_id)
+    if (chat_id, msg_id) in pending_family:
+        info_ = pending_family.pop((chat_id, msg_id))
         try:
             await client.edit_message(
                 chat_id, msg_id,
@@ -900,41 +920,57 @@ async def nekos_fetch(endpoint: str) -> str | None:
         return None
 
 
+MOTION = {
+    "kiss": ("💋", "blows a kiss to"),
+    "hug": ("🫂", "gives a big hug to"),
+    "cuddle": ("🌙", "snuggles up with"),
+    "dance": ("🪩", "hits the dance floor with"),
+    "kill": ("💥", "scores a cartoon K.O. against"),
+}
+
+
+def reaction_buttons():
+    return [[tap(f"{MOTION[k][0]} {k.title()}", "preview:"+k) for k in pair]
+            for pair in (("kiss", "hug"), ("dance", "cuddle"), ("kill",))] + [home_row()]
+
+
+async def preview(event, action):
+    caption = f"{MOTION[action][0]} **{action.title()}**  ·  Aviku reactions\nReply with /{action} in a group to use it."
+    if not await send_media_reply(event, action, caption):
+        await event.reply(caption)
+
+
+@client.on(command(pattern=r"^/reactions(?:@\w+)?$"))
+async def cmd_reactions(event):
+    await event.reply("🎬 **Reaction studio**\n\nTap a button for a solo preview. "
+                      "For a shared reaction, reply to someone with the command.",
+                      buttons=reaction_buttons())
+
+
 async def pick_media(category: str) -> str | None:
-    # 1. Local assets for custom-only categories
     if category in CUSTOM_ONLY:
         folder = ASSETS_DIR / category
         if folder.is_dir():
-            files = [p for p in folder.iterdir()
-                     if p.suffix.lower() in {".gif", ".png", ".jpg", ".jpeg", ".mp4", ".webm"}]
+            files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in
+                     {".gif", ".png", ".jpg", ".jpeg", ".mp4", ".webm"}]
+            loops = [p for p in files if p.suffix.lower() in {".gif", ".mp4", ".webm"}]
             if files:
-                return str(random.choice(files))
-        return None  # No nekos fallback for these
-
-    # 2. Nekos for everything else
+                return str(random.choice(loops or files))
+        return None
     endpoint = NEKOS_MAP.get(category)
-    if endpoint:
-        return await nekos_fetch(endpoint)
-    return None
+    return await nekos_fetch(endpoint) if endpoint else None
 
 
 async def send_media_reply(event, category: str, caption: str = "") -> bool:
     media = await pick_media(category)
-    if media:
-        try:
-            await event.reply(caption or None, file=media)
-            return True
-        except Exception as e:
-            log(f"[media send failed] {category}: {e}")
-
-    if category in CUSTOM_ONLY:
-        try:
-            await event.reply(f"🖼 No media in `assets/{category}/`")
-        except Exception:
-            pass
+    if not media:
+        return False
+    try:
+        await event.reply(caption or None, file=media, supports_streaming=media.endswith(".mp4"))
         return True
-
-    return False
+    except Exception as exc:
+        log(f"[reaction {category}] {type(exc).__name__}")
+        return False
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1052,6 +1088,7 @@ HELP_PAGES = {
         "/off — Disable greetings",
     ]),
     9: ("🎲 Fun", [
+        "/reactions — Preview GIFs",
         "Consent: /hug /kiss /sex",
         "         /dance /cuddle",
         "Direct: /bite /lick /kill",
@@ -1079,6 +1116,11 @@ HELP_PAGES = {
         "/afk [reason] — Set AFK",
     ]),
     11: ("🎮 Games", [
+        "/games — Open the arcade",
+        "/math — Quick Math",
+        "/scramble — Word Scramble",
+        "/rps — Rock Paper Scissors",
+        "/scores — Chat scoreboard",
         "/truth — Random truth question",
         "/dare — Random dare challenge",
         "/wyr — Would You Rather",
@@ -1132,7 +1174,7 @@ USAGE = {
 }
 
 
-@client.on(events.NewMessage(pattern=rf"^/({'|'.join(USAGE)})(?:@\w+)?$"))
+@client.on(command(pattern=rf"^/({'|'.join(USAGE)})(?:@\w+)?$"))
 async def cmd_usage(event):
     example = USAGE[event.pattern_match.group(1)]
     await event.reply(f"Example: `{example}`")
@@ -1157,7 +1199,7 @@ def directory(section=0):
     other = ("Play & Connect ›", "‹ Group tools")[section]
     return (
         f"📚 **Command Directory**  ·  {section+1}/2\n{RULE}\n"
-        f"**{title}**\nSelect a module or search with `/help mute`.",
+        f"**{title}**\nUse / . or ! before any command. Search with `/help mute`.",
         topic_buttons(SECTIONS[section]) + [
             [tap(other, f"dir:{1-section}")],
             [Button.inline("⌂ Home", b"start_back"), tap("✕ Close", "close")],
@@ -1166,7 +1208,7 @@ def directory(section=0):
 
 
 def find_commands(query):
-    term = query.strip().casefold().lstrip("/").strip()
+    term = query.strip().casefold().lstrip("/.!").strip()
     if not term:
         return directory()
     matches = []
@@ -1189,6 +1231,7 @@ def help_page_buttons(page: int):
         3: [tap("🛡 Group settings", "admin")],
         7: [tap("⚠️ Warning limit", "warn")],
         8: [tap("👋 Greetings", "greet")],
+        9: [tap("🎬 Preview reactions", "reactions")],
         11: [tap("🎮 Play now", "games")],
         12: [tap("🔥 My streak", "streak"), tap("🏆 Leaderboard", "board")],
         13: [tap("👤 My profile", "profile")],
@@ -1253,6 +1296,7 @@ def start_buttons(private=True):
     rows = [
         [Button.inline("📚 " + label("Help & Commands"), b"topics"), tap("🎮 " + label("Play"), "games")],
         [tap("👤 My Profile", "profile"), tap("🏆 Rankings", "board")],
+        [tap("🎬 Reactions", "reactions"), tap("🏅 Game scores", "scores")],
     ]
     if private:
         return [[add_button()]] + rows + [
@@ -1313,12 +1357,119 @@ def ranking_view(chat, mode):
     return text, [tabs, [tap("🔥 My streak", "streak"), tap("🎮 Play", "games")], home_row()]
 
 
+GAME_NAMES = {"rps": "✊ Rock Paper Scissors", "math": "⚡ Quick Math", "scramble": "🔤 Word Scramble"}
+WORDS = ("planet", "ticket", "turtle", "forest", "pillow", "velvet", "pencil", "cookie",
+         "rocket", "meadow", "parrot", "jungle", "silver", "tomato", "bottle", "castle",
+         "rabbit", "purple", "magnet", "sunset", "basket", "cactus", "cherry", "puzzle")
+HANDS = ("✊ Rock", "✋ Paper", "✌ Scissors")
+rounds = {}
+
+
 def game_buttons():
     return [
+        [tap("✊ Rock Paper Scissors", "rps")],
+        [tap("⚡ Quick Math", "math"), tap("🔤 Scramble", "scramble")],
         [tap("🤔 Truth", "truth"), tap("😈 Dare", "dare")],
-        [tap("🗳 Start a Would You Rather poll", "poll")],
+        [tap("🗳 Would You Rather", "poll"), tap("🏅 Scores", "scores")],
         home_row(),
     ]
+
+
+def make_round(mode):
+    if mode == "rps":
+        return "I’ve picked my hand. Can you beat me?", HANDS, random.randrange(3)
+    if mode == "math":
+        a, b = random.randint(3, 15), random.randint(2, 12)
+        op, value = random.choice([("+", a+b), ("×", a*b), ("−", a-b)])
+        choices = [str(value + delta) for delta in [0] + random.sample([-5,-3,-2,-1,1,2,3,5], 3)]
+        prompt = f"{a}  {op}  {b}  =  ?"
+        answer = str(value)
+    else:
+        choices = random.sample(WORDS, 4)
+        answer = choices[0]
+        letters = list(answer)
+        while "".join(letters) == answer:
+            random.shuffle(letters)
+        prompt = "Unscramble   " + " ".join(letters).upper()
+    random.shuffle(choices)
+    return prompt, choices, choices.index(answer)
+
+
+async def start_round(event, mode):
+    now = time.monotonic()
+    for key in list(rounds):
+        if rounds[key][0] <= now:
+            rounds.pop(key, None)
+    if len(rounds) >= 500:
+        return await event.reply("The arcade is busy. Try again in a minute.")
+    token = secrets.token_hex(6)
+    prompt, choices, correct = make_round(mode)
+    buttons = [Button.inline(value, f"round:{token}:{i}".encode()) for i, value in enumerate(choices)]
+    width = 3 if mode == "rps" else 2
+    rows = [buttons[i:i+width] for i in range(0, len(buttons), width)]
+    text = f"**{GAME_NAMES[mode]}**\n{RULE}\n{prompt}\n\nFirst tap plays · 60 seconds · 1 point for a win"
+    sent = await event.reply(text, buttons=rows)
+    rounds[(event.chat_id, sent.id)] = (time.monotonic()+60, token, mode, prompt, choices, correct)
+
+
+def score_view(chat):
+    rows = cur.execute("""
+        SELECT name, wins, plays FROM arcade_scores WHERE chat_id=?
+        ORDER BY wins DESC, plays ASC, user_id LIMIT 8
+    """, (chat,)).fetchall()
+    lines = ["🏅  Arcade scores  ·  This chat", RULE]
+    for i, (name, wins, plays) in enumerate(rows, 1):
+        lines.append(f"{i}. {name}   ·   {wins} pts / {plays} rounds")
+    if not rows:
+        lines.append("Play your first round to appear here.")
+    return "\n".join(lines)
+
+
+@client.on(events.CallbackQuery(data=re.compile(rb"^round:([0-9a-f]{12}):([0-3])$")))
+async def play_round(event):
+    key = (event.chat_id, event.message_id)
+    record = rounds.get(key)
+    if not record or record[1] != event.pattern_match.group(1).decode():
+        return await event.answer("Round closed. Use /games for another.", alert=True)
+    deadline, token, mode, prompt, choices, correct = record
+    index = int(event.pattern_match.group(2))
+    if index >= len(choices):
+        return await event.answer("Choose a visible answer.")
+    rounds.pop(key)
+    controls = [[tap("↻ Play again", mode), tap("🏅 Scores", "scores")], [tap("🎮 All games", "games")]]
+    if time.monotonic() >= deadline:
+        await event.answer("Time’s up")
+        return await event.edit("⏳ Round expired. Try again!", buttons=controls)
+    if mode == "rps":
+        result = (index - correct) % 3
+        won = result == 1
+        verdict = ("Draw", "Win", "Loss")[result]
+        detail = f"Your hand · {choices[index]}\nAviku · {choices[correct]}"
+    else:
+        won = index == correct
+        verdict = "Correct" if won else "Missed"
+        detail = f"{prompt}\nYour pick · {choices[index]}\nAnswer · {choices[correct]}"
+    sender = await event.get_sender()
+    name = " ".join((getattr(sender, "first_name", None) or "Player").split())[:24]
+    with conn:
+        cur.execute("""
+            INSERT INTO arcade_scores(chat_id,user_id,name,wins,plays) VALUES(?,?,?,?,1)
+            ON CONFLICT(chat_id,user_id) DO UPDATE SET
+            name=excluded.name, wins=wins+excluded.wins, plays=plays+1
+        """, (event.chat_id, event.sender_id, name, int(won)))
+    await event.answer("🎉 +1 point" if won else verdict)
+    await event.edit(f"{GAME_NAMES[mode]}\n{RULE}\n{name} · {verdict}  +{int(won)}\n\n{detail}",
+                     buttons=controls, parse_mode=None)
+
+
+@client.on(command(pattern=r"^/(rps|scramble|math|games|scores)(?:@\w+)?$"))
+async def cmd_arcade(event):
+    mode = event.pattern_match.group(1).lower()
+    if mode == "games":
+        return await event.reply("🎮 **Aviku Arcade**\n\nChoose a game. Scores stay in this chat.", buttons=game_buttons())
+    if mode == "scores":
+        return await event.reply(score_view(event.chat_id), parse_mode=None, buttons=game_buttons())
+    await start_round(event, mode)
 
 
 def progress_card(chat, uid, name, profile):
@@ -1418,12 +1569,23 @@ async def cb_menu(event):
         name = getattr(sender, "first_name", None) or "Member"
         card = progress_card(chat, event.sender_id, name, action == "profile")
         return await event.answer(card, alert=True)
+    if action in GAME_NAMES:
+        await event.answer()
+        return await start_round(event, action)
+    if action.startswith("preview:") and action[8:] in MOTION:
+        await event.answer()
+        return await preview(event, action[8:])
     if action == "poll":
         await event.answer()
         return await cmd_wyr(event)
     parse = "md"
     notice = None
-    if action in ("board", "day", "all"):
+    if action == "scores":
+        text, buttons, parse = score_view(chat), game_buttons(), None
+    elif action == "reactions":
+        text = "🎬 **Reaction studio**\n\nPreview a loop below. Reply to someone with /hug or /kiss to send a request."
+        buttons = reaction_buttons()
+    elif action in ("board", "day", "all"):
         text, buttons = ranking_view(chat, action)
         if chat < 0:
             parse = None
@@ -1448,7 +1610,7 @@ async def cb_menu(event):
         buttons = [[Button.url("Privacy", REPOSITORY + "/blob/main/PRIVACY.md"),
                     Button.url("Source code", REPOSITORY)], home_row()]
     elif action in ("games", "truth", "dare"):
-        text = "🎮 **Game night**\n\nPick a prompt or start a poll everyone can vote in."
+        text = "🎮 **Game night**\n\nWin rounds to climb the chat scoreboard. Or pick a prompt or poll."
         if action != "games":
             title, pool = ("🤔 Truth", TRUTH_POOL) if action == "truth" else ("😈 Dare", DARE_POOL)
             text = f"**{title}**\n\n{random.choice(pool)}"
@@ -1474,7 +1636,7 @@ async def cb_menu(event):
         pass
 
 
-@client.on(events.NewMessage(pattern=r"^/menu(?:@\w+)?$"))
+@client.on(command(pattern=r"^/menu(?:@\w+)?$"))
 async def cmd_menu(event):
     sender = await event.get_sender()
     await event.reply(start_hero(getattr(sender, "first_name", None), event.chat_id), buttons=start_buttons(event.is_private))
@@ -1487,7 +1649,7 @@ async def cb_topics(event):
     await event.edit(text, buttons=buttons)
 
 
-@client.on(events.NewMessage(pattern=r"^/dashboard(?:@\w+)?$"))
+@client.on(command(pattern=r"^/dashboard(?:@\w+)?$"))
 async def cmd_dashboard(event):
     if not event.is_group:
         return await event.reply("Use /dashboard in a group you manage.")
@@ -1497,7 +1659,7 @@ async def cmd_dashboard(event):
     await event.reply(text, buttons=buttons)
 
 
-@client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s+true)?$"))
+@client.on(command(pattern=r"^/start(?:@\w+)?(?:\s+true)?$"))
 async def cmd_start(event):
     sender = await event.get_sender()
     name = getattr(sender, "first_name", "friend")
@@ -1514,7 +1676,7 @@ async def cmd_start(event):
     await event.reply(hero, buttons=start_buttons(event.is_private))
 
 
-@client.on(events.NewMessage(pattern=r"^/help(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/help(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_help(event):
     text, buttons = find_commands(event.pattern_match.group(1) or "")
     await event.reply(text, buttons=buttons)
@@ -1568,7 +1730,7 @@ async def cb_admin(event):
         await event.answer("You're not an admin here.", alert=True)
 
 
-@client.on(events.NewMessage(pattern=r"^/id(?:@\w+)?$"))
+@client.on(command(pattern=r"^/id(?:@\w+)?$"))
 async def cmd_id(event):
     chat = await event.get_chat()
     fields = [
@@ -1583,7 +1745,7 @@ async def cmd_id(event):
     await event.reply(info("Identity", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/uptime(?:@\w+)?$"))
+@client.on(command(pattern=r"^/uptime(?:@\w+)?$"))
 async def cmd_uptime(event):
     await event.reply(info("Uptime", [
         ("Duration", humanize_uptime(time.time() - START_TIME)),
@@ -1629,7 +1791,7 @@ async def _group_stats(event, sub):
     await event.reply(info("Group stats · UTC", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/stats(?:@\w+)?(?:\s+(\w+))?$"))
+@client.on(command(pattern=r"^/stats(?:@\w+)?(?:\s+(\w+))?$"))
 async def cmd_stats(event):
     sub = (event.pattern_match.group(1) or "").lower()
     if event.is_group:
@@ -1899,7 +2061,7 @@ async def _stats_active(event):
 # ADMIN — /promote and /demote
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/promote(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/promote(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_promote(event):
     if not await require_admin(event):
         return
@@ -1922,7 +2084,7 @@ async def cmd_promote(event):
         await event.reply(error("Failed", f"`{e}`"))
 
 
-@client.on(events.NewMessage(pattern=r"^/demote(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/demote(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_demote(event):
     if not await require_admin(event):
         return
@@ -1944,7 +2106,7 @@ async def cmd_demote(event):
         await event.reply(error("Failed", f"`{e}`"))
 
 
-@client.on(events.NewMessage(pattern=r"^/adminlist(?:@\w+)?$"))
+@client.on(command(pattern=r"^/adminlist(?:@\w+)?$"))
 async def cmd_adminlist(event):
     chat_id = event.chat_id
     try:
@@ -1968,7 +2130,7 @@ async def cmd_adminlist(event):
 # ANTI-SPAM
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/antiflood(?:@\w+)?(?:\s+(\w+))?(?:\s+(\d+))?$"))
+@client.on(command(pattern=r"^/antiflood(?:@\w+)?(?:\s+(\w+))?(?:\s+(\d+))?$"))
 async def cmd_antiflood(event):
     if not await require_admin(event):
         return
@@ -1989,7 +2151,7 @@ async def cmd_antiflood(event):
     await event.reply(info("Anti-flood", [("Status", state), ("Usage", "`/antiflood on 5`")]))
 
 
-@client.on(events.NewMessage(pattern=r"^/antiraid(?:@\w+)?(?:\s+(\w+))?$"))
+@client.on(command(pattern=r"^/antiraid(?:@\w+)?(?:\s+(\w+))?$"))
 async def cmd_antiraid(event):
     if not await require_admin(event):
         return
@@ -2064,17 +2226,17 @@ async def _ban_like(event, flavor_key: str, label: str, icon: str):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/ban(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/ban(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_ban(event):
     await _ban_like(event, "ban", "Ban", "🔨")
 
 
-@client.on(events.NewMessage(pattern=r"^/fuck(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/fuck(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_fuck(event):
     await _ban_like(event, "fuck", "Fuck", "💀")
 
 
-@client.on(events.NewMessage(pattern=r"^/kick(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/kick(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_kick(event):
     if not await require_admin(event):
         return
@@ -2093,7 +2255,7 @@ async def cmd_kick(event):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/mute(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/mute(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_mute(event):
     if not await require_admin(event):
         return
@@ -2112,7 +2274,7 @@ async def cmd_mute(event):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/tmute(?:@\w+)?(?:\s+(\d+[smhd]))?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/tmute(?:@\w+)?(?:\s+(\d+[smhd]))?(?:\s+(.+))?$"))
 async def cmd_tmute(event):
     if not await require_admin(event):
         return
@@ -2136,7 +2298,7 @@ async def cmd_tmute(event):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/unban(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/unban(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_unban(event):
     if not await require_admin(event):
         return
@@ -2152,7 +2314,7 @@ async def cmd_unban(event):
     except Exception as e:
         await event.reply(error("Failed", str(e)))
 
-@client.on(events.NewMessage(pattern=r"^/unmute(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/unmute(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_unmute(event):
     """Remove mute (send_messages restriction), but keep ban restrictions intact."""
     if not await require_admin(event):
@@ -2216,7 +2378,7 @@ async def cb_unban(event):
 # FILTERS
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/filters(?:@\w+)?$"))
+@client.on(command(pattern=r"^/filters(?:@\w+)?$"))
 async def cmd_filters(event):
     chat_id = event.chat_id
     cur.execute("SELECT keyword, media_type FROM filters WHERE chat_id=?", (chat_id,))
@@ -2227,7 +2389,7 @@ async def cmd_filters(event):
     await event.reply(list_panel("🔎", "Filters", items))
 
 
-@client.on(events.NewMessage(pattern=r"^/filter(?:@\w+)?\s+(\S+)(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/filter(?:@\w+)?\s+(\S+)(?:\s+(.+))?$"))
 async def cmd_filter(event):
     if not await require_admin(event):
         return
@@ -2261,7 +2423,7 @@ async def cmd_filter(event):
     await event.reply(success("Filter saved", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/stop(?:@\w+)?\s+(.+)$"))
+@client.on(command(pattern=r"^/stop(?:@\w+)?\s+(.+)$"))
 async def cmd_stop_filter(event):
     if not await require_admin(event):
         return
@@ -2279,7 +2441,7 @@ async def cmd_stop_filter(event):
 # PINS
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/pin(?:@\w+)?$"))
+@client.on(command(pattern=r"^/pin(?:@\w+)?$"))
 async def cmd_pin(event):
     if not await require_admin(event):
         return
@@ -2295,7 +2457,7 @@ async def cmd_pin(event):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/unpin(?:@\w+)?$"))
+@client.on(command(pattern=r"^/unpin(?:@\w+)?$"))
 async def cmd_unpin(event):
     if not await require_admin(event):
         return
@@ -2331,7 +2493,7 @@ async def _apply_locks(chat_id: int):
     await client(EditChatDefaultBannedRightsRequest(chat_id, rights))
 
 
-@client.on(events.NewMessage(pattern=r"^/lock(?:@\w+)?\s+(\w+)$"))
+@client.on(command(pattern=r"^/lock(?:@\w+)?\s+(\w+)$"))
 async def cmd_lock(event):
     if not await require_admin(event):
         return
@@ -2345,7 +2507,7 @@ async def cmd_lock(event):
     await event.reply(success(f"Locked: {t}"))
 
 
-@client.on(events.NewMessage(pattern=r"^/lockall(?:@\w+)?$"))
+@client.on(command(pattern=r"^/lockall(?:@\w+)?$"))
 async def cmd_lockall(event):
     """Lock the entire chat — only admins can send messages."""
     if not await require_admin(event):
@@ -2369,7 +2531,7 @@ async def cmd_lockall(event):
         await event.reply(error("Failed", str(e)))
 
 
-@client.on(events.NewMessage(pattern=r"^/unlockall(?:@\w+)?$"))
+@client.on(command(pattern=r"^/unlockall(?:@\w+)?$"))
 async def cmd_unlockall(event):
     """Fully unlock the chat — everyone can send anything."""
     if not await require_admin(event):
@@ -2393,7 +2555,7 @@ async def cmd_unlockall(event):
 _tag_cancel: set[int] = set()
 
 
-@client.on(events.NewMessage(pattern=r"^/tagall(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/tagall(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_tagall(event):
     if not await require_admin(event):
         return
@@ -2423,7 +2585,7 @@ async def cmd_tagall(event):
     await event.reply(success("Tagging started", [("Note", "use /cancel to stop")]))
 
 
-@client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?$"))
+@client.on(command(pattern=r"^/cancel(?:@\w+)?$"))
 async def cmd_cancel(event):
     _tag_cancel.add(event.chat_id)
     await event.reply(success("Tagging cancelled"))
@@ -2433,7 +2595,7 @@ async def cmd_cancel(event):
 # WARNINGS
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/setwarns(?:@\w+)?\s+(\d+)$"))
+@client.on(command(pattern=r"^/setwarns(?:@\w+)?\s+(\d+)$"))
 async def cmd_setwarns(event):
     if not await require_admin(event):
         return
@@ -2448,7 +2610,7 @@ def warn_limit(chat_id: int) -> int:
     return int(get_setting(chat_id, "warn_limit", 3))
 
 
-@client.on(events.NewMessage(pattern=r"^/warn(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/warn(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_warn(event):
     if not await require_admin(event):
         return
@@ -2480,7 +2642,7 @@ async def cmd_warn(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/unwarn(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/unwarn(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_unwarn(event):
     if not await require_admin(event):
         return
@@ -2503,7 +2665,7 @@ async def cmd_unwarn(event):
 # PURGE
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/purge(?:@\w+)?(?:\s+(\d+))?$"))
+@client.on(command(pattern=r"^/purge(?:@\w+)?(?:\s+(\d+))?$"))
 async def cmd_purge(event):
     if not await require_admin(event):
         return
@@ -2571,7 +2733,7 @@ async def cmd_purge(event):
 # GREETINGS — welcome + goodbye with photo/GIF/video
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/setwelcome(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/setwelcome(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_setwelcome(event):
     if not await require_admin(event):
         return
@@ -2616,7 +2778,7 @@ async def cmd_setwelcome(event):
     await event.reply(success("Welcome saved", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/setgoodbye(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/setgoodbye(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_setgoodbye(event):
     if not await require_admin(event):
         return
@@ -2661,7 +2823,7 @@ async def cmd_setgoodbye(event):
     await event.reply(success("Goodbye saved", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/off(?:@\w+)?$"))
+@client.on(command(pattern=r"^/off(?:@\w+)?$"))
 async def cmd_off(event):
     if not await require_admin(event):
         return
@@ -2792,9 +2954,9 @@ async def on_chat_action(event):
 # AFK
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/?afk(?:@\w+)?(?:\s+(.+))?$", func=lambda e: e.is_group))
+@client.on(command(pattern=r"^/?afk(?:@\w+)?(?:\s+(.+))?$", func=lambda e: e.is_group))
 async def cmd_afk(event):
-    msg = (event.message.message or "").lower().lstrip("/")
+    msg = (event.message.message or "").lower().lstrip("/.!")
     if not msg.startswith("afk"):
         return
     reason = (event.pattern_match.group(1) or "AFK").strip()
@@ -2813,7 +2975,7 @@ async def cmd_afk(event):
 # CONSENT SYSTEM — hug / kiss / sex
 # ═══════════════════════════════════════════════════════════
 
-pending_perms: dict[int, dict] = {}
+pending_perms: dict[tuple[int, int], dict] = {}
 
 
 async def request_consent(event, action: str):
@@ -2831,7 +2993,7 @@ async def request_consent(event, action: str):
     target_m = mention(uid, name)
 
     prompt = (
-        f"💌 **Permission request**\n\n"
+        f"💌 **{action.title()} request**  ·  {PERMISSION_TIMEOUT}s\n\n"
         f"  {BULLET} From: {sender_m}\n"
         f"  {BULLET} To: {target_m}\n"
         f"  {BULLET} Action: {action}\n\n"
@@ -2843,7 +3005,7 @@ async def request_consent(event, action: str):
          Button.inline("❌ Decline", f"perm:no:{sender.id}:{uid}:{action}".encode())],
     ])
 
-    pending_perms[sent.id] = {
+    pending_perms[(event.chat_id, sent.id)] = {
         "requester_id": sender.id,
         "requester_name": sender.first_name,
         "target_id": uid,
@@ -2857,8 +3019,8 @@ async def request_consent(event, action: str):
 
 async def _expire_permission(msg_id: int, chat_id: int):
     await asyncio.sleep(PERMISSION_TIMEOUT)
-    if msg_id in pending_perms:
-        info_ = pending_perms.pop(msg_id)
+    if (chat_id, msg_id) in pending_perms:
+        info_ = pending_perms.pop((chat_id, msg_id))
         try:
             await client.edit_message(
                 chat_id, msg_id,
@@ -2879,47 +3041,34 @@ async def cb_permission(event):
         await event.answer("This request isn't for you", alert=True)
         return
 
-    info_ = pending_perms.pop(event.message_id, None)
-    if not info_:
-        await event.answer("This request has expired", alert=True)
-        return
-
-    target_user = await client.get_entity(target_id)
-    target_name = getattr(target_user, "first_name", "user")
-
+    key = (event.chat_id, event.message_id)
+    info_ = pending_perms.get(key)
+    if not info_ or (info_["requester_id"], info_["target_id"], info_["action"]) != (requester_id, target_id, action):
+        return await event.answer("This request has expired", alert=True)
+    pending_perms.pop(key)
     if choice == "no":
-        await event.edit(f"💔 **{target_name}** declined the {action}")
         await event.answer("Declined")
-        return
-
-    requester_user = await client.get_entity(requester_id)
-    requester_name = getattr(requester_user, "first_name", "user")
-
-    emoji_pool = ["💖", "💕", "💗", "💞", "💓", "🌸"]
-    e = random.choice(emoji_pool)
-    caption = f"{e} {mention(requester_id, requester_name)} had done **{action}** with {mention(target_id, target_name)} {e}"
-
-    try:
-        await event.delete()
-    except Exception:
-        pass
-
+        return await event.edit("💌 Request declined.", buttons=None)
+    await event.answer("Accepted 💖")
+    icon, verb = MOTION.get(action, ("💕", "shares a moment with"))
+    actor = mention(requester_id, info_["requester_name"])
+    target = mention(target_id, info_["target_name"])
+    caption = f"{icon} {actor} {verb} {target}"
     media = await pick_media(action)
     if media:
         try:
-            await client.send_file(event.chat_id, media, caption=caption)
-            await event.answer("Accepted 💖")
+            await client.send_file(event.chat_id, media, caption=caption,
+                                   supports_streaming=media.endswith(".mp4"))
+        except Exception as exc:
+            log(f"[accepted reaction] {type(exc).__name__}")
+        else:
+            try:
+                await event.delete()
+            except Exception:
+                await event.edit("💗 Request accepted.", buttons=None)
             return
-        except Exception as e2:
-            log(f"[consent media failed] {e2}")
+    await event.edit(caption, buttons=None)
 
-    # No media — send hint + caption
-    if action in CUSTOM_ONLY:
-        await client.send_message(event.chat_id,
-            f"🖼 No media in `assets/{action}/`\n\n{caption}")
-    else:
-        await client.send_message(event.chat_id, caption)
-    await event.answer("Accepted 💖")
 
 @client.on(events.CallbackQuery(data=re.compile(rb"^fam:(\w+):(yes|no):(\d+):(\d+)$")))
 async def cb_family(event):
@@ -2932,7 +3081,7 @@ async def cb_family(event):
         await event.answer("This request isn't for you", alert=True)
         return
 
-    info_ = pending_family.pop(event.message_id, None)
+    info_ = pending_family.pop((event.chat_id, event.message_id), None)
     if not info_:
         await event.answer("This request has expired", alert=True)
         return
@@ -3018,9 +3167,11 @@ async def cb_family(event):
 # CONSENT COMMANDS — hug / kiss / sex
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=rf"^/({'|'.join(CONSENT_ACTIONS)})(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=rf"^/({'|'.join(CONSENT_ACTIONS)})(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_consent(event):
     action = event.pattern_match.group(1).lower()
+    if action in MOTION and not event.is_reply and len((event.raw_text or "").split()) == 1:
+        return await preview(event, action)
     await request_consent(event, action)
 
 
@@ -3037,7 +3188,7 @@ DIRECT_CUSTOM_VERBS = {
 }
 
 
-@client.on(events.NewMessage(pattern=rf"^/({'|'.join(DIRECT_CUSTOM_VERBS)})(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=rf"^/({'|'.join(DIRECT_CUSTOM_VERBS)})(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_direct_custom(event):
     action = event.pattern_match.group(1).lower()
     with_target_verb, no_target_verb = DIRECT_CUSTOM_VERBS[action]
@@ -3083,6 +3234,10 @@ async def cmd_direct_custom(event):
     }
     icon = icon.get(action, "✨" )
 
+    if action == "kill":
+        if not target:
+            return await preview(event, action)
+        icon, with_target_verb = MOTION[action]
     if target:
         caption = f"{icon} **{sender.first_name}** {with_target_verb} **{target}** {icon}"
     else:
@@ -3101,7 +3256,7 @@ SELF_ACTIONS = {
 }
 
 
-@client.on(events.NewMessage(pattern=rf"^/({'|'.join(SELF_ACTIONS)})(?:@\w+)?$"))
+@client.on(command(pattern=rf"^/({'|'.join(SELF_ACTIONS)})(?:@\w+)?$"))
 async def cmd_self_fun(event):
     action = event.pattern_match.group(1).lower()
     verb = SELF_ACTIONS.get(action, action)
@@ -3153,7 +3308,7 @@ NEKOS_FUN = {
 }
 
 
-@client.on(events.NewMessage(pattern=rf"^/({'|'.join(NEKOS_FUN)})(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=rf"^/({'|'.join(NEKOS_FUN)})(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_nekos_fun(event):
     action = event.pattern_match.group(1).lower()
     verb = NEKOS_FUN[action]
@@ -3202,7 +3357,7 @@ async def cmd_nekos_fun(event):
 # SOCIAL — couple / waifu / wish
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/couple(?:@\w+)?$"))
+@client.on(command(pattern=r"^/couple(?:@\w+)?$"))
 async def cmd_couple(event):
     chat_id = event.chat_id
     now = time.time()
@@ -3271,7 +3426,7 @@ async def _pick_target_or_random(event):
         pass
     return None, None
 
-@client.on(events.NewMessage(pattern=r"^/love(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/love(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_love(event):
     sender = await event.get_sender()
     uid, name = await _pick_target_or_random(event)
@@ -3301,7 +3456,7 @@ async def cmd_love(event):
         await event.reply(caption)
 
 
-@client.on(events.NewMessage(pattern=r"^/crush(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/crush(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_crush(event):
     sender = await event.get_sender()
     uid, name = await _pick_target_or_random(event)
@@ -3329,7 +3484,7 @@ async def cmd_crush(event):
         await event.reply(caption)
 
 
-@client.on(events.NewMessage(pattern=r"^/iq(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/iq(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_iq(event):
     uid, name = await _pick_target_or_random(event)
     if not uid:
@@ -3358,7 +3513,7 @@ async def cmd_iq(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/waifu(?:@\w+)?$"))
+@client.on(command(pattern=r"^/waifu(?:@\w+)?$"))
 async def cmd_waifu(event):
     chat_id = event.chat_id
     user_id = event.sender_id
@@ -3419,7 +3574,7 @@ async def cmd_waifu(event):
     if not await send_media_reply(event, "waifu", caption):
         await event.reply(caption)
 
-@client.on(events.NewMessage(pattern=r"^/clearwaifu(?:@\w+)?$"))
+@client.on(command(pattern=r"^/clearwaifu(?:@\w+)?$"))
 async def cmd_clear_waifu(event):
     if event.sender_id not in SUPERADMINS:
         return await event.reply(error("Permission denied", "Only the bot owner can use this."))
@@ -3428,7 +3583,7 @@ async def cmd_clear_waifu(event):
     await event.reply("✅ All waifu cache cleared")
 
 
-@client.on(events.NewMessage(pattern=r"^/wish(?:@\w+)?\s+(.+)$"))
+@client.on(command(pattern=r"^/wish(?:@\w+)?\s+(.+)$"))
 async def cmd_wish(event):
     text = event.pattern_match.group(1)
     pct = random.randint(1, 100)
@@ -3440,7 +3595,7 @@ async def cmd_wish(event):
     if not await send_media_reply(event, "wish", caption):
         await event.reply(caption)
 
-@client.on(events.NewMessage(pattern=r"^/couple_reset(?:@\w+)?$"))
+@client.on(command(pattern=r"^/couple_reset(?:@\w+)?$"))
 async def cmd_couple_reset(event):
     if not await require_admin(event):
         return
@@ -3449,14 +3604,14 @@ async def cmd_couple_reset(event):
     await event.reply(success("Couple reset — next /couple will pick new"))
 
 
-@client.on(events.NewMessage(pattern=r"^/waifu_reset(?:@\w+)?$"))
+@client.on(command(pattern=r"^/waifu_reset(?:@\w+)?$"))
 async def cmd_waifu_reset(event):
     cur.execute("DELETE FROM waifu_daily WHERE chat_id=? AND user_id=?",
                 (event.chat_id, event.sender_id))
     conn.commit()
     await event.reply(success("Your waifu reset — next /waifu will pick new"))
 
-@client.on(events.NewMessage(pattern=r"^/brotherhood(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/brotherhood(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_brotherhood(event):
     sender = await event.get_sender()
     uid, name = await _pick_target_or_random(event)
@@ -3491,7 +3646,7 @@ async def cmd_brotherhood(event):
     if not await send_media_reply(event, "brotherhood", caption):
         await event.reply(caption)
 
-@client.on(events.NewMessage(pattern=r"^/sisterhood(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/sisterhood(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_sisterhood(event):
     sender = await event.get_sender()
     uid, name = await _pick_target_or_random(event)
@@ -3525,7 +3680,7 @@ async def cmd_sisterhood(event):
     if not await send_media_reply(event, "sisterhood", caption):
         await event.reply(caption)
 
-@client.on(events.NewMessage(pattern=r"^/friendship(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/friendship(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_friendship(event):
     sender = await event.get_sender()
     uid, name = await _pick_target_or_random(event)
@@ -3563,7 +3718,7 @@ async def cmd_friendship(event):
 # STREAK COMMANDS
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/streak(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/streak(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_streak(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -3613,7 +3768,7 @@ async def cmd_streak(event):
     await event.reply(info("Streak", fields))
 
 
-@client.on(events.NewMessage(pattern=r"^/topstreaks(?:@\w+)?$"))
+@client.on(command(pattern=r"^/topstreaks(?:@\w+)?$"))
 async def cmd_topstreaks(event):
     cur.execute(
         "SELECT name, current, longest FROM streaks WHERE chat_id=? "
@@ -3779,12 +3934,12 @@ def _reply_target(event):
     return None, None
 
 
-@client.on(events.NewMessage(pattern=r"^/truth(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/truth(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_truth(event):
     await _send_game(event, "🤔", "Truth", TRUTH_POOL)
 
 
-@client.on(events.NewMessage(pattern=r"^/dare(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/dare(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_dare(event):
     await _send_game(event, "😈", "Dare", DARE_POOL)
 
@@ -3826,7 +3981,7 @@ async def _send_game(event, icon: str, label: str, pool: list):
     await event.reply(out, buttons=game_buttons())
 
 
-@client.on(events.NewMessage(pattern=r"^/wyr(?:@\w+)?$"))
+@client.on(command(pattern=r"^/wyr(?:@\w+)?$"))
 async def cmd_wyr(event):
     a, b = random.choice(WYR_POOL)
     text = (
@@ -3902,7 +4057,7 @@ async def message_handler(event):
     if not event.is_group:
         return
     msg = event.message.message or ""
-    if not msg or msg.startswith("/"):
+    if not msg or re.match(r"^[/!.]\w", msg):
         return
 
     # ── Streak update ──
@@ -4085,7 +4240,7 @@ async def main():
 # FAMILY COMMANDS — global
 # ═══════════════════════════════════════════════════════════
 
-@client.on(events.NewMessage(pattern=r"^/marry(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/marry(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_marry(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4093,7 +4248,7 @@ async def cmd_marry(event):
     await send_family_proposal(event, "marry", uid, name)
 
 
-@client.on(events.NewMessage(pattern=r"^/divorce(?:@\w+)?$"))
+@client.on(command(pattern=r"^/divorce(?:@\w+)?$"))
 async def cmd_divorce(event):
     sender = await event.get_sender()
     m = get_marriage(sender.id)
@@ -4110,7 +4265,7 @@ async def cmd_divorce(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/adopt(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/adopt(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_adopt(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4118,7 +4273,7 @@ async def cmd_adopt(event):
     await send_family_proposal(event, "adopt", uid, name)
 
 
-@client.on(events.NewMessage(pattern=r"^/disown(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/disown(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_disown(event):
     sender = await event.get_sender()
     uid, name = await resolve_target(event)
@@ -4141,7 +4296,7 @@ async def cmd_disown(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/disownme(?:@\w+)?$"))
+@client.on(command(pattern=r"^/disownme(?:@\w+)?$"))
 async def cmd_disownme(event):
     sender = await event.get_sender()
     parent = get_parent(sender.id)
@@ -4158,7 +4313,7 @@ async def cmd_disownme(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/friend(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/friend(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_friend(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4166,7 +4321,7 @@ async def cmd_friend(event):
     await send_family_proposal(event, "friend", uid, name)
 
 
-@client.on(events.NewMessage(pattern=r"^/removefriend(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/removefriend(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_removefriend(event):
     sender = await event.get_sender()
     uid, name = await resolve_target(event)
@@ -4184,7 +4339,7 @@ async def cmd_removefriend(event):
         await event.reply(error("You're not friends"))
 
 
-@client.on(events.NewMessage(pattern=r"^/brother(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/brother(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_brother(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4192,7 +4347,7 @@ async def cmd_brother(event):
     await send_family_proposal(event, "brother", uid, name)
 
 
-@client.on(events.NewMessage(pattern=r"^/sister(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/sister(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_sister(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4200,7 +4355,7 @@ async def cmd_sister(event):
     await send_family_proposal(event, "sister", uid, name)
 
 
-@client.on(events.NewMessage(pattern=r"^/unbrother(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/unbrother(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_unbrother(event):
     sender = await event.get_sender()
     uid, name = await resolve_target(event)
@@ -4218,7 +4373,7 @@ async def cmd_unbrother(event):
         await event.reply(error("Not brothers"))
 
 
-@client.on(events.NewMessage(pattern=r"^/unsister(?:@\w+)?(?:\s+(.+))?$"))
+@client.on(command(pattern=r"^/unsister(?:@\w+)?(?:\s+(.+))?$"))
 async def cmd_unsister(event):
     sender = await event.get_sender()
     uid, name = await resolve_target(event)
@@ -4235,7 +4390,7 @@ async def cmd_unsister(event):
     else:
         await event.reply(error("Not sisters"))
 
-@client.on(events.NewMessage(pattern=r"^/family(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/family(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_family(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4325,7 +4480,7 @@ async def cmd_family(event):
     await event.reply(f"👪  **{name}'s Family**\n\n{body}")
 
 
-@client.on(events.NewMessage(pattern=r"^/relations(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/relations(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_relations(event):
     uid, name = await resolve_target(event)
     if not uid:
@@ -4377,7 +4532,7 @@ async def cmd_relations(event):
     await event.reply(f"🔗  **{name}'s Relations**\n\n{body}")
 
 
-@client.on(events.NewMessage(pattern=r"^/tree(?:@\w+)?$"))
+@client.on(command(pattern=r"^/tree(?:@\w+)?$"))
 async def cmd_tree(event):
     cur.execute("SELECT * FROM marriages ORDER BY married_at DESC LIMIT 20")
     marriages = cur.fetchall()
@@ -4411,7 +4566,7 @@ async def cmd_tree(event):
 
     await event.reply("🌳  **Global Family Tree**\n\n" + "\n".join(lines))
 
-@client.on(events.NewMessage(pattern=r"^/profile(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/profile(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_profile(event):
     uid, default_name = await resolve_target(event)
     if not uid:
@@ -4597,7 +4752,7 @@ async def cmd_profile(event):
     await event.reply(card)
 
 
-@client.on(events.NewMessage(pattern=r"^/setname(?:@\w+)?\s+(.+)$"))
+@client.on(command(pattern=r"^/setname(?:@\w+)?\s+(.+)$"))
 async def cmd_setname(event):
     sender = await event.get_sender()
     name = event.pattern_match.group(1).strip()
@@ -4624,7 +4779,7 @@ async def cmd_setname(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/clearname(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/clearname(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_clearname(event):
     sender = await event.get_sender()
     target_id = sender.id
@@ -4640,7 +4795,7 @@ async def cmd_clearname(event):
     await event.reply("✅  Custom name removed globally")
 
 
-@client.on(events.NewMessage(pattern=r"^/setphoto(?:@\w+)?$"))
+@client.on(command(pattern=r"^/setphoto(?:@\w+)?$"))
 async def cmd_setphoto(event):
     chat_id = event.chat_id
     sender = await event.get_sender()
@@ -4664,7 +4819,7 @@ async def cmd_setphoto(event):
     await event.reply("✅  **Profile photo set globally**")
 
 
-@client.on(events.NewMessage(pattern=r"^/clearphoto(?:@\w+)?(?:\s+.*)?$"))
+@client.on(command(pattern=r"^/clearphoto(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_clearphoto(event):
     sender = await event.get_sender()
     target_id = sender.id
