@@ -239,8 +239,8 @@ def init_db():
         PRIMARY KEY (chat_id, key)
     );
     CREATE TABLE IF NOT EXISTS filters (
-        chat_id INTEGER, key TEXT, value TEXT,
-        PRIMARY KEY (chat_id, key)
+        chat_id INTEGER, keyword TEXT, text TEXT, media_type TEXT, file_id TEXT,
+        PRIMARY KEY (chat_id, keyword)
     );
     CREATE TABLE IF NOT EXISTS warnings (
         chat_id INTEGER, user_id INTEGER, count INTEGER DEFAULT 0,
@@ -259,7 +259,7 @@ def init_db():
         chat_id INTEGER,
         user_id INTEGER,
         choice TEXT,
-        PRIMARY KEY (msg_id, user_id)
+        PRIMARY KEY (chat_id, msg_id, user_id)
     );
     CREATE TABLE IF NOT EXISTS couple_daily (
         chat_id INTEGER PRIMARY KEY,
@@ -349,7 +349,27 @@ def init_db():
         PRIMARY KEY (user1_id, user2_id, kind)
     );
     """)
-    conn.commit()
+    # Upgrade existing Railway volumes atomically. Keep all filters and votes.
+    columns = {r[1] for r in cur.execute("PRAGMA table_info(filters)")}
+    keys = {r[1] for r in cur.execute("PRAGMA table_info(wyr_votes)") if r[5]}
+    with conn:
+        cur.execute("BEGIN IMMEDIATE")
+        if "key" in columns and "keyword" not in columns:
+            cur.execute("ALTER TABLE filters RENAME COLUMN key TO keyword")
+        if "value" in columns and "text" not in columns:
+            cur.execute("ALTER TABLE filters RENAME COLUMN value TO text")
+        if "media_type" not in columns:
+            cur.execute("ALTER TABLE filters ADD COLUMN media_type TEXT")
+        if "file_id" not in columns:
+            cur.execute("ALTER TABLE filters ADD COLUMN file_id TEXT")
+        if "chat_id" not in keys:
+            cur.execute("ALTER TABLE wyr_votes RENAME TO wyr_votes_legacy")
+            cur.execute("""CREATE TABLE wyr_votes (
+                msg_id INTEGER, chat_id INTEGER, user_id INTEGER, choice TEXT,
+                PRIMARY KEY (chat_id, msg_id, user_id))""")
+            cur.execute("""INSERT INTO wyr_votes
+                SELECT msg_id, chat_id, user_id, choice FROM wyr_votes_legacy""")
+            cur.execute("DROP TABLE wyr_votes_legacy")
 
 
 init_db()
@@ -782,7 +802,7 @@ async def require_admin(event) -> bool:
 # TARGET RESOLUTION
 # ═══════════════════════════════════════════════════════════
 
-async def resolve_target(event):
+async def resolve_target(event, *, argument=None):
     if event.is_reply:
         msg = await event.get_reply_message()
         if msg and msg.sender_id:
@@ -803,9 +823,11 @@ async def resolve_target(event):
 
     text = event.message.message or ""
     parts = text.split(maxsplit=1)
-    if len(parts) < 2:
+    if argument is None:
+        argument = parts[1] if len(parts) > 1 else ""
+    if not argument.strip():
         return None, None
-    arg = parts[1].split()[0]
+    arg = argument.split()[0]
 
     if arg.startswith("@"):
         uname = arg[1:].lower()
@@ -999,7 +1021,7 @@ HELP_PAGES = {
         "/fuck — Ban (fun)",
         "/mute — Mute user",
         "/unmute — Restore messaging",
-        "/tmute <time> — Temp mute",
+        "/tmute 10m @user — Mute for 1m to 365d",
         "/unban — Unban user",
     ]),
     5: ("🔎 Filters", [
@@ -1038,10 +1060,12 @@ HELP_PAGES = {
         "       /smile /wave /wink",
         "       /pout /happy /laugh",
         "       /facepalm /highfive",
-        "       /murder",
+        "       /murder /shy",
     ]),
     10: ("💑 Social & AFK", [
         "/couple — Random pair",
+        "/waifu_reset — Reset your daily pick",
+        "/couple_reset — Reset group pair (admin)",
         "/waifu — Today's waifu",
         "/love — Love bond %",
         "/crush — Crush level %",
@@ -1088,11 +1112,28 @@ HELP_PAGES = {
         "/stats — Full bot stats",
         "/stats groups — All groups",
         "/stats users — User counts",
+        "/clearwaifu — Clear all daily picks (owner)",
         "/stats active — Today's activity",
         "(superadmin only)",
     ]),
 }
 TOTAL_HELP_PAGES = len(HELP_PAGES)
+
+
+USAGE = {
+    "filter": "/filter hello Welcome!",
+    "stop": "/stop hello",
+    "lock": "/lock media",
+    "setwarns": "/setwarns 3",
+    "wish": "/wish a sunny day",
+    "setname": "/setname Alex",
+}
+
+
+@client.on(events.NewMessage(pattern=rf"^/({'|'.join(USAGE)})(?:@\w+)?$"))
+async def cmd_usage(event):
+    example = USAGE[event.pattern_match.group(1)]
+    await event.reply(f"Example: `{example}`")
 
 
 def help_page_text(page: int) -> str:
@@ -1782,10 +1823,10 @@ async def cmd_tmute(event):
     tstr = event.pattern_match.group(1)
     if not tstr:
         return await event.reply(error("Usage", "`/tmute 10m @user` or reply"))
-    secs = parse_time(tstr)
-    if not secs:
-        return await event.reply(error("Bad duration", "Use 10s / 5m / 2h / 1d"))
-    uid, name = await resolve_target(event)
+    secs = parse_time(tstr) if len(tstr) <= 10 else None
+    if not secs or not 60 <= secs <= 365 * 86400:
+        return await event.reply(error("Bad duration", "Choose 1 minute to 365 days, e.g. /tmute 10m @user"))
+    uid, name = await resolve_target(event, argument=event.pattern_match.group(2) or "")
     if not uid:
         return await event.reply(error("Usage", "`/tmute 10m @username` or reply"))
     until = int((datetime.now(timezone.utc) + timedelta(seconds=secs)).timestamp())
@@ -1948,6 +1989,8 @@ async def cmd_pin(event):
     if not event.is_reply:
         return await event.reply(error("Reply to a message to pin it"))
     msg = await event.get_reply_message()
+    if not msg:
+        return await event.reply(error("The original message is no longer available."))
     try:
         await client.pin_message(event.chat_id, msg.id, notify=False)
         await event.reply(success("Pinned"))
@@ -2175,6 +2218,8 @@ async def cmd_purge(event):
         # Reply-based purge — use message IDs directly (no history fetch)
         reply = await event.get_reply_message()
 
+        if not reply:
+            return await event.reply(error("The original message is no longer available."))
         # Deleted from reply to command message
         start = reply.id
         end = event.message.id
@@ -3080,7 +3125,7 @@ async def cmd_waifu(event):
 @client.on(events.NewMessage(pattern=r"^/clearwaifu(?:@\w+)?$"))
 async def cmd_clear_waifu(event):
     if event.sender_id not in SUPERADMINS:
-        return
+        return await event.reply(error("Permission denied", "Only the bot owner can use this."))
     cur.execute("DELETE FROM waifu_daily")
     conn.commit()
     await event.reply("✅ All waifu cache cleared")
@@ -3507,13 +3552,6 @@ async def cmd_wyr(event):
 async def cb_wyr(event):
     choice = event.pattern_match.group(1).decode()
 
-    # Save vote
-    cur.execute(
-        "INSERT OR REPLACE INTO wyr_votes(msg_id, chat_id, user_id, choice) VALUES(?,?,?,?)",
-        (event.message_id, event.chat_id, event.sender_id, choice)
-    )
-    conn.commit()
-
     # Load options
     cur.execute(
         "SELECT value FROM settings WHERE chat_id=? AND key=?",
@@ -3526,9 +3564,16 @@ async def cb_wyr(event):
 
     a_text, b_text = row["value"].split("|", 1)
 
+    # Save vote
+    cur.execute(
+        "INSERT OR REPLACE INTO wyr_votes(msg_id, chat_id, user_id, choice) VALUES(?,?,?,?)",
+        (event.message_id, event.chat_id, event.sender_id, choice)
+    )
+    conn.commit()
+
     # Count votes
-    cur.execute("SELECT choice, COUNT(*) c FROM wyr_votes WHERE msg_id=? GROUP BY choice",
-                (event.message_id,))
+    cur.execute("SELECT choice, COUNT(*) c FROM wyr_votes WHERE chat_id=? AND msg_id=? GROUP BY choice",
+                (event.chat_id, event.message_id))
     counts = {"A": 0, "B": 0}
     for r in cur.fetchall():
         counts[r["choice"]] = r["c"]
