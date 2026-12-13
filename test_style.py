@@ -20,8 +20,8 @@ class StyleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(bytes(e) for e in entities))
 
     def test_buttons(self):
-        self.assertTrue(Button.inline("Close", b"ui:close").style.bg_danger)
-        self.assertTrue(Button.inline("Pause", b"vc:pause").style.bg_primary)
+        self.assertTrue(Button.inline("Close", b"ui:close").text.startswith("🖤"))
+        self.assertTrue(Button.inline("Pause", b"vc:pause").text.startswith("🩷"))
         self.assertEqual(Button.inline("Accept", b"perm:yes:1:2:kiss").data, b"perm:yes:1:2:kiss")
 
     async def test_moderation_guard(self):
@@ -43,7 +43,8 @@ class StyleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("4:24", text)
             self.assertIn("Requested by: Kai", text)
             self.assertEqual([len(r) for r in keys], [3, 3, 1])
-            self.assertTrue(keys[0][-1].style.bg_danger)
+            self.assertFalse(keys[0][-1].style.bg_danger)
+            self.assertFalse(keys[0][0].style.bg_primary)
             await p.control(-5, "pause", None)
         with patch("voice_player.time.monotonic", return_value=162):
             self.assertIn("0:32", p.panel(-5)[0])
