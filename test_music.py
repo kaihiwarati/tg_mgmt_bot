@@ -65,6 +65,33 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         await self.p.advance(-5)
         self.assertFalse(path.exists())
 
+    async def test_relay_matching_and_validation(self):
+        from unittest.mock import patch
+        async def results(*args):
+            yield dict(id="12345678901", title="Justin Bieber Baby Remix")
+            yield dict(id="kffacxfA7G4", title="Justin Bieber - Baby")
+        p = self.p
+        p.user = Mock()
+        peer = NS(bot=True, id=8671727457)
+        p.user.get_entity = AsyncMock(return_value=peer)
+        conv = AsyncMock()
+        p.user.conversation.return_value = conv
+        conv.__aenter__.return_value = conv
+        reply = NS(sender_id=peer.id, raw_text="kffacxfA7G4", audio=True,
+                   file=NS(size=8, mime_type="audio/mp4"),
+                   download_media=AsyncMock(return_value=b"1234ftyp"))
+        conv.get_reply.return_value = reply
+        with patch("voice_player.flat_titles", results):
+            track = await p.find_song("baby by justin bieber", None, 0)
+            self.assertEqual(track[1], "YouTube Relay · Justin Bieber - Baby")
+            conv.send_message.assert_awaited_once_with("/audio kffacxfA7G4")
+            reply.file.size = 20000001
+            self.assertIsNone(await p.relay_audio("baby", 0))
+            reply.download_media.assert_awaited_once()
+            peer.id = 1
+            self.assertIsNone(await p.relay_audio("baby", 0))
+            self.assertEqual(conv.send_message.await_count, 2)
+
     async def test_song_search_and_queue(self):
         from unittest.mock import patch
         e = NS(raw_text="/play Artist Song", reply=AsyncMock())
