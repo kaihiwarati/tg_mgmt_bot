@@ -187,6 +187,38 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         with patch("asyncio.create_subprocess_exec", run):
             self.assertEqual(await youtube("shape of you"), (b"audio", "Ed Sheeran"))
 
+    async def test_dedicated_login_and_private_cache(self):
+        import os
+        from unittest.mock import patch
+        from voice_player import SignInRequired
+        p = self.p
+        p.user = Mock()
+        row = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfake"
+        env = {"AVIKU_RELAY":"0", "AVIKU_YOUTUBE_COOKIES":row+"\n"+row.replace("youtube", "example")}
+        with patch.dict(os.environ, env), patch("voice_player.youtube", AsyncMock(
+                side_effect=[SignInRequired("sign-in"), (b"audio", "Singer - Title")])) as yt:
+            result = await p.lookup("Title", None, 0)
+            self.assertEqual(result, await p.lookup("title", None, 0))
+            self.assertEqual(yt.await_count, 2)
+            self.assertFalse(yt.await_args_list[0].kwargs)
+            self.assertEqual(yt.await_args.kwargs["cookies"], "# Netscape HTTP Cookie File\n"+row+"\n")
+            self.assertFalse(Player().song_cache)
+
+    async def test_cookie_file_cleanup(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from voice_player import youtube
+        files = []
+        async def run(*args, **kwargs):
+            path = Path(args[args.index("--cookies")+1])
+            files.append(path)
+            self.assertEqual(path.read_bytes(), b"fixture")
+            self.assertNotIn("fixture", args)
+            raise asyncio.TimeoutError
+        with patch("voice_player.run_search", run), self.assertRaises(PlayerNotice):
+            await youtube("Title", cookies="fixture")
+        self.assertFalse(files[0].exists())
+
     async def test_youtube_errors_do_not_leak_details(self):
         from voice_player import youtube_error
         reason = youtube_error(b"Sign in to confirm you are not a bot. private-data")
