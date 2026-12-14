@@ -4,9 +4,10 @@ import os
 import re
 import tempfile
 import shutil
+import json
 import time
 import random
-import sqlite3
+import unicodedata
 import hashlib
 import sys
 from pathlib import Path
@@ -15,7 +16,7 @@ from aviku_ui import Button, lettering
 from telethon.sessions import StringSession
 
 TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
-GUIDE = ("Start a group voice chat. Try /play song name for YouTube, /play saved: title for saved music, or reply to audio "
+GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /end\n"
          "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
@@ -65,56 +66,22 @@ async def run_search(*args, timeout=45):
             await proc.wait()
 
 
-def youtube_auth(folder):
-    """Scope a private Netscape export to YouTube, inside the search temp dir."""
-    raw = os.getenv("YOUTUBE_COOKIES", "")
-    if not raw.strip():
-        return []
-    invalid = PlayerNotice("YouTube session configuration is invalid or expired.")
-    if len(raw) > 131072:
-        raise invalid
-    rows = []
-    for line in raw.splitlines():
-        line = line.removeprefix("#HttpOnly_")
-        if not line.strip() or line.startswith("#"):
-            continue
-        fields = line.split("\t")
-        if len(fields) != 7 or "\0" in line:
-            raise invalid
-        host, subdomains, path, secure, expiry, name, value = fields
-        if host not in {".youtube.com", "youtube.com", "www.youtube.com", "music.youtube.com"}:
-            continue
-        if (subdomains != ("TRUE" if host.startswith(".") else "FALSE")
-                or secure not in {"TRUE", "FALSE"} or not path.startswith("/")
-                or not re.fullmatch(r"[0-9]{1,12}", expiry) or not name or not value):
-            raise invalid
-        if int(expiry) and int(expiry) <= time.time():
-            continue
-        rows.append(line)
-    if not rows:
-        raise invalid
-    jar = Path(folder) / "youtube.cookies"
-    with os.fdopen(os.open(jar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                   "w", encoding="utf8", newline="\n") as out:
-        out.write("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
-    return ["--cookies", str(jar)]
-
-
 async def download(source, selector, minimum, timeout):
     with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
         output = Path(tmp) / "track"
         result, errors = await run_search(
-            *youtube_auth(tmp), "--max-downloads", "1", "--max-filesize", "20000000",
+            "--max-downloads", "1", "--max-filesize", "20000000",
             "--match-filter", f"duration > {minimum} & duration <= 900 & !is_live",
             "-f", selector, "--abort-on-unavailable-fragments", "--fragment-retries", "1",
             "--no-simulate", "--print", "after_move:%(title)s", "--fixup", "never",
             "-o", str(output), "--", source, timeout=timeout)
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
-            reason = youtube_error(errors)
-            if os.getenv("YOUTUBE_COOKIES", "").strip() and "sign-in" in reason:
-                reason = "YouTube rejected the configured session. Ask the bot owner to check it."
-            return None, reason
+            return None, youtube_error(errors) if source.startswith("ytsearch") else "Unavailable"
         return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip()
+
+
+class SignInRequired(PlayerNotice):
+    pass
 
 
 async def youtube(query):
@@ -124,8 +91,56 @@ async def youtube(query):
     except asyncio.TimeoutError:
         raise PlayerNotice("YouTube timed out.")
     if not data:
+        if "sign-in" in title or "rate-limiting" in title:
+            raise SignInRequired(title)
         raise PlayerNotice(title)
     return data, title
+
+
+def words(text):
+    normalized = unicodedata.normalize("NFKC", text.casefold())
+    return set(re.findall(r"[^\W_]+", normalized))
+
+
+def matches(query, entry):
+    title = entry.get("title") or ""
+    artist = entry.get("uploader") or ""
+    duration = entry.get("duration") or 0
+    url = entry.get("webpage_url") or ""
+    if not (35 < duration <= 900) or not re.fullmatch(r"https://soundcloud\.com/[\w-]+/[\w-]+", url):
+        return False
+    requested = words(query) - {"official", "video", "audio", "lyrics", "by", "music"}
+    actual = words(title)
+    variants = {"remix", "cover", "slowed", "sped", "nightcore", "instrumental", "karaoke",
+                "bootleg", "rework", "mashup", "edit", "live", "flip", "acoustic", "reverb"}
+    if actual & {"preview", "snippet", "teaser"} or (actual & variants) - requested:
+        return False
+    return bool(requested & actual) and requested <= (actual | words(artist))
+
+
+async def soundcloud(query):
+    query = valid_query(query)
+    try:
+        async with asyncio.timeout(65):
+            results, _ = await run_search("--flat-playlist", "--dump-json", "--", "scsearch8:" + query, timeout=20)
+            attempts = 0
+            for line in results.splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not matches(query, entry):
+                    continue
+                attempts += 1
+                data, title = await download(entry["webpage_url"],
+                    "bestaudio[format_id!*=preview][filesize<=?20000000]", 35, 40)
+                if data:
+                    return data, "SoundCloud · " + title
+                if attempts >= 3:
+                    break
+    except asyncio.TimeoutError:
+        raise PlayerNotice("SoundCloud timed out. Try again in a moment.")
+    raise PlayerNotice("No matching full track available on SoundCloud. Try the artist and title.")
 
 
 def clock(seconds):
@@ -157,38 +172,8 @@ class Player:
         self.started = self.paused_at = 0
         self.details = {}
         self.refresh = None
+        self.retry_youtube = 0
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
-
-    def youtube_cache(self, query, track=None):
-        """Private per-group cache. Disk failures must never block playback."""
-        key = hashlib.sha256(valid_query(query).casefold().encode()).hexdigest()
-        now = int(time.time())
-        try:
-            self.library.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(self.library / "youtube.sqlite", timeout=1)
-            try:
-                with db:
-                    db.execute("CREATE TABLE IF NOT EXISTS tracks (key TEXT PRIMARY KEY, "
-                               "created INTEGER, title TEXT, digest BLOB, audio BLOB)")
-                    db.execute("DELETE FROM tracks WHERE created <= ?", (now - 86400,))
-                    if track is None:
-                        row = db.execute("SELECT audio, title, digest FROM tracks WHERE key=?", (key,)).fetchone()
-                        if row and hashlib.sha256(row[0]).digest() == row[2]:
-                            return row[:2]
-                        if row:
-                            db.execute("DELETE FROM tracks WHERE key=?", (key,))
-                    else:
-                        audio, title = track
-                        if 0 < len(audio) <= 20_000_000 and shutil.disk_usage(self.library).free > 70_000_000:
-                            db.execute("DELETE FROM tracks WHERE key=?", (key,))
-                            db.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks "
-                                       "ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 4)")
-                            db.execute("INSERT INTO tracks VALUES (?, ?, ?, ?, ?)",
-                                       (key, now, title, hashlib.sha256(audio).digest(), audio))
-            finally:
-                db.close()
-        except (OSError, sqlite3.Error) as exc:
-            print("YouTube cache unavailable:", type(exc).__name__)
 
     def saved_path(self, name):
         key = " ".join(name.casefold().split())
@@ -360,15 +345,42 @@ class Player:
 
     async def find_song(self, query, event, generation):
         query = valid_query(query)
-        await event.reply("🩷  Searching YouTube…", parse_mode=None)
-        if generation != self.generation:
-            raise PlayerNotice("Search cancelled.")
-        return await youtube(query)
+        if time.monotonic() < self.retry_youtube:
+            await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
+            return await soundcloud(query)
+
+        await event.reply("🩷  Searching for a full track…", parse_mode=None)
+        yt = asyncio.create_task(youtube(query))
+        tasks = [yt]
+        try:
+            # Give YouTube a short head start, then accept the first full track.
+            done, _ = await asyncio.wait(tasks, timeout=1.5)
+            pending = set(tasks)
+            while pending:
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    pending.remove(task)
+                    try:
+                        return task.result()
+                    except PlayerNotice as exc:
+                        if task is yt and isinstance(exc, SignInRequired):
+                            self.retry_youtube = time.monotonic() + 900
+                        if len(tasks) == 2 and not pending:
+                            raise
+                if len(tasks) == 1:
+                    tasks.append(asyncio.create_task(soundcloud(query)))
+                    pending.add(tasks[-1])
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def control(self, chat, action, event):
         found = None
-        cached = False
-        saved_request = False
         if action == "end":
             self.generation += 1
             if not self.tracks and self.searching:
@@ -383,18 +395,11 @@ class Player:
                 generation = self.generation
                 self.searching = True
                 try:
-                    saved_request = words[1].casefold().startswith("saved:")
-                    if saved_request:
-                        title = " ".join(words[1][6:].split())
-                        saved = self.saved_path(title)
-                        if not saved.is_file():
-                            raise PlayerNotice("Saved track not found. Try /play song name for YouTube.")
-                        found = (await asyncio.to_thread(saved.read_bytes), "Saved · " + title.title())
+                    saved = self.saved_path(words[1])
+                    if saved.is_file():
+                        found = (await asyncio.to_thread(saved.read_bytes), "Saved · " + " ".join(words[1].split()).title())
                     else:
-                        found = await asyncio.to_thread(self.youtube_cache, words[1])
-                        cached = found is not None
-                        if not cached:
-                            found = await self.find_song(words[1], event, generation)
+                        found = await self.find_song(words[1], event, generation)
                 finally:
                     self.searching = False
         async with self.lock:
@@ -406,12 +411,8 @@ class Player:
                 track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
                 name, path = track
                 source = "YouTube" if found else "Telegram"
-                if cached:
-                    source = "YouTube · cached"
-                elif found and not saved_request:
-                    await asyncio.to_thread(self.youtube_cache, words[1], found)
-                if found and saved_request:
-                    source, name = "Saved", name.removeprefix("Saved · ")
+                if found and name.startswith(("SoundCloud · ", "Saved · ")):
+                    source, name = name.split(" · ", 1)
                 sender = await event.get_sender() if hasattr(event, "get_sender") else None
                 requester = " ".join((getattr(sender, "first_name", None) or "Member").split())[:32]
                 self.details[path] = (duration(path), source, requester)
@@ -475,7 +476,7 @@ def register(bot, command, is_admin, api_id, api_hash):
         except Exception as exc:
             print("Audio library:", type(exc).__name__)
             return await event.reply("Could not save this track. Try an MP3.")
-        await event.reply("Saved for the music group. Use /play saved: " + name, parse_mode=None)
+        await event.reply("Saved for the music group. Use /play " + name, parse_mode=None)
 
     async def handle(event, action, button=False):
         chat = event.chat_id
