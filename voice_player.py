@@ -428,7 +428,9 @@ class Player:
                 if task is not self.pending_auto or self.tracks or self.searching:
                     return
                 source = "SoundCloud" if name.startswith("SoundCloud · ") else "YouTube"
-                name = name.removeprefix("SoundCloud · ")
+                if name.startswith("YouTube Relay · "):
+                    source = "YouTube Relay"
+                name = name.removeprefix(source + " · ")
                 if any(track_key(name) == track_key(old) for old in self.history):
                     raise PlayerNotice("Repeat")
                 name, path = await self.encode(data, name)
@@ -460,7 +462,7 @@ class Player:
                     return
                 name, path = await self.encode(data, title)
                 source = "YouTube"
-                if name.startswith(("SoundCloud · ", "Saved · ")):
+                if name.startswith(("SoundCloud · ", "Saved · ", "YouTube Relay · ")):
                     source, name = name.split(" · ", 1)
                 self.details[path] = (duration(path), source, request.requester)
                 self.tracks[0] = (name, path)
@@ -508,8 +510,50 @@ class Player:
             return await asyncio.to_thread(saved.read_bytes), "Saved · " + query.title()
         return await self.find_song(query, event, generation)
 
+    async def relay_audio(self, query, generation):
+        # The private Telegram Serverless handler accepts only /audio VIDEO_ID.
+        relay = await self.user.get_entity("AvikuMusicRelayBot")
+        if not relay.bot or relay.id != 8671727457:
+            return
+        async for row in flat_titles(query, 3):
+            vid = row.get("id", "")
+            title = row.get("title") or ""
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or not title:
+                continue
+            tokens = words(query) - {"by", "official", "video", "music", "audio"}
+            if not tokens or not tokens <= (words(title) | words(row.get("uploader") or "")):
+                continue
+            if (words(title) & {"remix", "cover", "slowed", "karaoke", "sped", "live"}) - words(query):
+                continue
+            if generation != self.generation:
+                return
+            async with self.user.conversation(relay, timeout=12) as conv:
+                sent = await conv.send_message("/audio " + vid)
+                reply = await conv.get_reply(sent)
+                if (reply.sender_id != relay.id or reply.raw_text != vid or not reply.audio
+                        or reply.file.mime_type != "audio/mp4"
+                        or not 0 < (reply.file.size or 0) <= 20_000_000
+                        or generation != self.generation):
+                    return
+                data = await reply.download_media(bytes)
+                if data and len(data) == reply.file.size and data[4:8] == b"ftyp":
+                    return data, "YouTube Relay · " + title[:150]
+                return
+
     async def find_song(self, query, event, generation):
         query = valid_query(query)
+        if self.user and os.getenv("AVIKU_RELAY", "1") == "1":
+            if event:
+                await event.reply("🩷  Searching YouTube via Telegram…", parse_mode=None)
+            try:
+                async with asyncio.timeout(20):
+                    result = await self.relay_audio(query, generation)
+                    if result:
+                        return result
+            except Exception as exc:
+                print("Music relay:", type(exc).__name__)
+            if generation != self.generation:
+                raise PlayerNotice("Search cancelled.")
         if time.monotonic() < self.retry_youtube:
             if event:
                 await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
@@ -611,7 +655,7 @@ class Player:
                 track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
                 name, path = track
                 source = "YouTube" if found else "Telegram"
-                if found and name.startswith(("SoundCloud · ", "Saved · ")):
+                if found and name.startswith(("SoundCloud · ", "Saved · ", "YouTube Relay · ")):
                     source, name = name.split(" · ", 1)
                 self.details[path] = (duration(path), source, requester)
                 self.tracks.append((name, path))
