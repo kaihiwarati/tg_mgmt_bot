@@ -1247,7 +1247,7 @@ HELP_PAGES = {
         "/family — Your family",
         "/tree — Group family tree",
         "/relations @user",
-        "/profile @user — Profile card",
+        "/profile — Yourself, a reply or @username",
         "/setname <text> — Custom name",
         "/clearname — Reset name",
         "/setphoto — Reply to image",
@@ -4684,190 +4684,153 @@ async def cmd_tree(event):
 
     await event.reply("🌳  **Global Family Tree**\n\n" + "\n".join(lines))
 
+def profile_name(uid, fallback):
+    from html import escape
+    name = " ".join((get_display_name(uid, fallback) or str(uid)).split())[:40]
+    return escape(name, quote=False)
+
+
+def profile_link(uid, fallback):
+    return f'<a href="tg://user?id={uid}">{profile_name(uid, fallback)}</a>'
+
+
+def profile_panel(chat, uid, fallback, owner, page="home"):
+    name = profile_name(uid, fallback)
+    tabs = {"home": "Overview", "bonds": "Bonds"}
+    if chat < 0:
+        tabs["today"] = "Today"
+    if uid == owner:
+        tabs["edit"] = "Edit"
+    if page not in tabs:
+        page = "home"
+    lines = [f"🖤  {lettering('Aviku Profile')}  🩷", "",
+             f"<b>{name}</b>  ·  <code>{uid}</code>", ""]
+    if page == "edit":
+        lines += ["<b>Make it yours</b>", "These changes apply in every group.", "",
+                  "✎  <code>/setname Alex</code> · Pick a name",
+                  "📷  /setphoto · Reply to a photo, GIF or video",
+                  "↺  /clearname · Restore your Telegram name",
+                  "↺  /clearphoto · Remove your custom photo", "",
+                  "Open /profile again after changing your photo."]
+    elif page == "bonds":
+        lines.append("<b>Family &amp; friends</b>  ·  All groups")
+        marriage = get_marriage(uid)
+        parent = get_parent(uid)
+        if marriage:
+            partner = "user2" if marriage["user1_id"] == uid else "user1"
+            link = profile_link(marriage[partner+"_id"], marriage[partner+"_name"])
+            lines.append(f"💍  Married to {link}  ·  {marriage['romance'] or 0} romance")
+        if parent:
+            lines.append("🌱  Parent · " + profile_link(parent["parent_id"], parent["parent_name"]))
+        kids, friends = get_children(uid), get_friends(uid)
+        brothers, sisters = get_bonds(uid, "brother"), get_bonds(uid, "sister")
+        lines += [f"🧸  Children · {len(kids)}     Friends · {len(friends)}",
+                  f"🌸  Brothers · {len(brothers)}     Sisters · {len(sisters)}"]
+        if friends:
+            lines += ["", "🤝  " + "  ·  ".join(profile_link(u, n) for u, n in friends[:3])]
+        if not any((marriage, parent, kids, friends, brothers, sisters)):
+            lines += ["", "No bonds yet. Open /help to explore social commands."]
+    elif chat > 0:
+        if uid == owner:
+            lines.extend(my_stats(uid).split(RULE, 1)[1].strip().splitlines())
+            lines.insert(4, "<b>Your activity across groups</b>")
+        else:
+            lines.append("Open /profile in a shared group to see activity there.")
+    else:
+        row = get_streak(chat, uid)
+        today = _today_str()
+        active = (today, _yesterday_str())
+        count = row["today_count"] if row and row["last_counted"] == today else 0
+        days = row["current"] if row and row["last_streak_day"] in active else 0
+        best = row["longest"] if row else 0
+        if page == "home":
+            rank = "Unranked"
+            if days:
+                place = cur.execute(
+                    "SELECT 1+COUNT(*) FROM streaks WHERE chat_id=? AND current>? "
+                    "AND last_streak_day IN (?,?)", (chat, days, *active)).fetchone()[0]
+                rank = f"#{place}"
+            lines += ["<b>In this group</b>",
+                      f"💬  Messages · {get_total_messages(chat, uid):,}",
+                      f"🔥  Streak · {days}d     Best · {best}d",
+                      f"🏆  Streak rank · {rank}"]
+        else:
+            lines.append("<b>Today in this group</b>")
+        filled = min(10, count * 10 // STREAK_THRESHOLD)
+        left = max(0, STREAK_THRESHOLD - count)
+        lines += ["", f"🩷  Daily goal   {count:,} / {STREAK_THRESHOLD}",
+                  "▰" * filled + "▱" * (10 - filled) + f"   {min(100, count * 100 // STREAK_THRESHOLD)}%",
+                  f"{left} more to reach today’s goal" if left else "Goal reached ✨"]
+        if page == "today":
+            cutoff = time.time() - 86400
+            pick = cur.execute("SELECT * FROM waifu_daily WHERE chat_id=? AND user_id=? AND set_at>?",
+                               (chat, uid, cutoff)).fetchone()
+            pair = cur.execute("SELECT * FROM couple_daily WHERE chat_id=? AND (user1_id=? OR user2_id=?) AND set_at>?",
+                               (chat, uid, uid, cutoff)).fetchone()
+            lines += ["Resets at midnight UTC", "", "<b>Daily picks</b>"]
+            lines.append("💖  Waifu · " + (profile_link(pick["waifu_id"], pick["waifu_name"]) if pick else "No active pick"))
+            match = "No active match"
+            if pair:
+                partner = "user2" if pair["user1_id"] == uid else "user1"
+                match = profile_link(pair[partner+"_id"], pair[partner+"_name"])
+            lines.append("🎀  Couple · " + match)
+
+    def button(label, target):
+        return Button.inline(label, f"pf:{owner}:{uid}:{target}".encode())
+
+    nav = [button(label, key) for key, label in tabs.items() if key != page]
+    return "\n".join(lines), [nav, [button("Refresh", page), button("Close", "close")]]
+
+
+async def send_profile(event, uid, default_name):
+    card, buttons = profile_panel(event.chat_id, uid, default_name, event.sender_id)
+    prof = get_profile(uid)
+    ref = prof["photo_ref"] if prof else None
+    if ref and ref.startswith("msg:"):
+        try:
+            _, src_chat, src_id = ref.split(":")
+            msg = await client.get_messages(int(src_chat), ids=int(src_id))
+            if msg and msg.media:
+                return await client.send_file(event.chat_id, msg.media, caption=card,
+                                              buttons=buttons, parse_mode="html")
+        except Exception as exc:
+            log(f"[profile photo failed] {type(exc).__name__}")
+    return await event.reply(card, buttons=buttons, parse_mode="html", link_preview=False)
+
+
 @client.on(command(pattern=r"^/profile(?:@\w+)?(?:\s+.*)?$"))
 async def cmd_profile(event):
-    uid, default_name = await resolve_target(event)
-    if not uid:
+    uid, name = await resolve_target(event)
+    if uid is None and not event.is_reply and len((event.message.message or "").split()) == 1:
         sender = await event.get_sender()
-        uid = sender.id
-        default_name = getattr(sender, "first_name", "you")
+        uid, name = sender.id, getattr(sender, "first_name", None)
+    if not isinstance(uid, int) or not 0 < uid < 2**63:
+        return await event.reply("I couldn’t find that member. Reply to their message or use /profile @username.")
+    return await send_profile(event, uid, name)
 
-    # Determine the source chat for per-chat stats
-    stat_chat_id = event.chat_id
 
-    # Custom name/photo (global)
-    prof = get_profile(uid)
-    display_name = prof["custom_name"] if (prof and prof["custom_name"]) else default_name
-    photo_ref = prof["photo_ref"] if prof else None
-
-    # Total messages (per-chat — uses current chat)
-    total_msgs = get_total_messages(stat_chat_id, uid)
-
-    # Streak (per-chat)
-    streak_row = get_streak(stat_chat_id, uid)
-    streak_current = streak_row["current"] if streak_row else 0
-    streak_longest = streak_row["longest"] if streak_row else 0
-    today_count = streak_row["today_count"] if streak_row else 0
-    rank = get_streak_rank(stat_chat_id, uid)
-
-    progress = min(today_count, STREAK_THRESHOLD)
-    bar_filled = progress * 10 // STREAK_THRESHOLD
-    progress_bar = "▰" * bar_filled + "▱" * (10 - bar_filled)
-
-    # Warnings (per-chat)
-    cur.execute("SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
-                (stat_chat_id, uid))
-    warn_row = cur.fetchone()
-    warn_count = warn_row["count"] if warn_row else 0
-    warn_lim = warn_limit(stat_chat_id)
-
-    # Marriage (global)
-    m = get_marriage(uid)
-    spouse_id = None
-    spouse_name = None
-    romance = 0
-    if m:
-        spouse_id = m["user2_id"] if m["user1_id"] == uid else m["user1_id"]
-        spouse_name = m["user2_name"] if m["user1_id"] == uid else m["user1_name"]
-        other_prof = get_profile(spouse_id)
-        if other_prof and other_prof["custom_name"]:
-            spouse_name = other_prof["custom_name"]
-        romance = m["romance"] or 0
-
-    # Parent (global)
-    p = get_parent(uid)
-    parent_id = p["parent_id"] if p else None
-    parent_name = p["parent_name"] if p else None
-    if parent_id:
-        pprof = get_profile(parent_id)
-        if pprof and pprof["custom_name"]:
-            parent_name = pprof["custom_name"]
-
-    # Children (global)
-    kids = get_children(uid)
-    kid_count = len(kids)
-
-    # Friends (global)
-    friends = get_friends(uid)
-    friend_count = len(friends)
-
-    # Siblings (global)
-    bros = get_bonds(uid, "brother")
-    sis = get_bonds(uid, "sister")
-
-    # Waifu today (per-chat)
-    cur.execute(
-        "SELECT waifu_id, waifu_name FROM waifu_daily WHERE chat_id=? AND user_id=?",
-        (stat_chat_id, uid)
-    )
-    wrow = cur.fetchone()
-    waifu_id = None
-    waifu_name = None
-    if wrow:
-        waifu_id = wrow["waifu_id"]
-        waifu_name = wrow["waifu_name"]
-        wprof = get_profile(waifu_id)
-        if wprof and wprof["custom_name"]:
-            waifu_name = wprof["custom_name"]
-
-    # Couple today (per-chat)
-    cur.execute(
-        "SELECT user1_id, user1_name, user2_id, user2_name FROM couple_daily WHERE chat_id=?",
-        (stat_chat_id,)
-    )
-    crow = cur.fetchone()
-    couple_id = None
-    couple_name = None
-    if crow and uid in (crow["user1_id"], crow["user2_id"]):
-        couple_id = crow["user2_id"] if crow["user1_id"] == uid else crow["user1_id"]
-        couple_name = crow["user2_name"] if crow["user1_id"] == uid else crow["user1_name"]
-        cprof = get_profile(couple_id)
-        if cprof and cprof["custom_name"]:
-            couple_name = cprof["custom_name"]
-
-    # ── Build Aviku card ──
-    ARROW = "⟶"
-    lines = []
-    lines.append("┏━━━━━━━━━━━━━━━━━━━━━━━━━┓")
-    lines.append("┃  ✨  **AVIKU PROFILE**  ✨  ┃")
-    lines.append("┗━━━━━━━━━━━━━━━━━━━━━━━━━┛")
-    lines.append("")
-
-    lines.append(f"  {ARROW}  👤  **USER:** {display_name}")
-    lines.append(f"  {ARROW}  🆔  **USER ID:** `{uid}`")
-    lines.append(f"  {ARROW}  💬  **TOTAL MESSAGES:** {total_msgs:,}")
-    lines.append(f"  {ARROW}  🔥  **STREAK:** {streak_current} days (best: {streak_longest})")
-    if rank:
-        lines.append(f"  {ARROW}  🏆  **RANK:** #{rank}")
-
-    lines.append("")
-    lines.append(f"  {ARROW}  📊  **TODAY PROGRESS:**")
-    lines.append(f"      {progress_bar}  {progress}/{STREAK_THRESHOLD}")
-
-    # Family section (global)
-    has_family = m or p or kid_count > 0 or friend_count > 0 or bros or sis
-
-    if has_family:
-        lines.append("")
-        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        lines.append("       👪  **FAMILY**")
-        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        lines.append("")
-
-        if m:
-            lines.append(f"  {ARROW}  💍  **MARRIED TO:** {mention(spouse_id, spouse_name)}")
-            hearts_filled = min(5, romance // 10)
-            hearts = "❤️" * hearts_filled + "🤍" * (5 - hearts_filled)
-            lines.append(f"  {ARROW}  ❤️  **ROMANCE:** {hearts} ({romance})")
-
-        if p:
-            lines.append(f"  {ARROW}  👨  **PARENT:** {mention(parent_id, parent_name)}")
-
-        if kid_count:
-            lines.append(f"  {ARROW}  👶  **CHILDREN:** {kid_count}")
-
-        if friend_count:
-            lines.append(f"  {ARROW}  🤝  **FRIENDS:** {friend_count}")
-
-        if bros:
-            lines.append(f"  {ARROW}  🤜  **BROTHERS:** {len(bros)}")
-
-        if sis:
-            lines.append(f"  {ARROW}  🤛  **SISTERS:** {len(sis)}")
-
-    # Today section (per-chat)
-    if waifu_id or couple_id:
-        lines.append("")
-        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        lines.append("       ✨  **TODAY**")
-        lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        lines.append("")
-
-        if waifu_id:
-            lines.append(f"  {ARROW}  💖  **WAIFU:** {mention(waifu_id, waifu_name)}")
-
-        if couple_id:
-            lines.append(f"  {ARROW}  🎀  **COUPLE:** {mention(couple_id, couple_name)}")
-
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"     ⚜️  _{BOT_NAME}_  ·  /help")
-
-    card = "\n".join(lines)
-
-    # Send photo + caption if set
-    if photo_ref and photo_ref.startswith("msg:"):
-        try:
-            _, src_chat, src_id = photo_ref.split(":")
-            src_msg = await client.get_messages(int(src_chat), ids=int(src_id))
-            if src_msg and src_msg.media:
-                caption = card if len(card) <= 1024 else card[:1000] + "…"
-                await client.send_file(event.chat_id, src_msg.media, caption=caption)
-                return
-        except Exception as e:
-            log(f"[profile photo failed] {e}")
-
-    await event.reply(card)
+@client.on(events.CallbackQuery(data=re.compile(rb"^pf:(\d+):(\d+):(home|bonds|today|edit|close)$")))
+async def profile_button(event):
+    from telethon.errors import MessageNotModifiedError
+    _, owner, uid, page = event.data.decode().split(":")
+    owner, uid = int(owner), int(uid)
+    if owner != event.sender_id:
+        return await event.answer("Open /profile to use your own controls.", alert=True)
+    if page == "close":
+        await event.answer()
+        return await event.delete()
+    try:
+        user = await event.get_sender() if uid == owner else await client.get_entity(uid)
+        name = getattr(user, "first_name", None)
+    except Exception:
+        row = get_streak(event.chat_id, uid)
+        name = row["name"] if row else str(uid)
+    text, buttons = profile_panel(event.chat_id, uid, name, owner, page)
+    try:
+        await event.edit(text, buttons=buttons, parse_mode="html", link_preview=False)
+    except MessageNotModifiedError:
+        return await event.answer("Already up to date")
+    await event.answer()
 
 
 @client.on(command(pattern=r"^/setname(?:@\w+)?\s+(.+)$"))
@@ -4984,3 +4947,4 @@ if __name__ == "__main__":
             client.loop.run_until_complete(client.disconnect())
         except Exception:
             pass
+
