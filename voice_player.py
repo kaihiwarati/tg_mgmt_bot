@@ -65,17 +65,55 @@ async def run_search(*args, timeout=45):
             await proc.wait()
 
 
+def youtube_auth(folder):
+    """Scope a private Netscape export to YouTube, inside the search temp dir."""
+    raw = os.getenv("YOUTUBE_COOKIES", "")
+    if not raw.strip():
+        return []
+    invalid = PlayerNotice("YouTube session configuration is invalid or expired.")
+    if len(raw) > 131072:
+        raise invalid
+    rows = []
+    for line in raw.splitlines():
+        line = line.removeprefix("#HttpOnly_")
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 7 or "\0" in line:
+            raise invalid
+        host, subdomains, path, secure, expiry, name, value = fields
+        if host not in {".youtube.com", "youtube.com", "www.youtube.com", "music.youtube.com"}:
+            continue
+        if (subdomains != ("TRUE" if host.startswith(".") else "FALSE")
+                or secure not in {"TRUE", "FALSE"} or not path.startswith("/")
+                or not re.fullmatch(r"[0-9]{1,12}", expiry) or not name or not value):
+            raise invalid
+        if int(expiry) and int(expiry) <= time.time():
+            continue
+        rows.append(line)
+    if not rows:
+        raise invalid
+    jar = Path(folder) / "youtube.cookies"
+    with os.fdopen(os.open(jar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                   "w", encoding="utf8", newline="\n") as out:
+        out.write("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
+    return ["--cookies", str(jar)]
+
+
 async def download(source, selector, minimum, timeout):
     with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
         output = Path(tmp) / "track"
         result, errors = await run_search(
-            "--max-downloads", "1", "--max-filesize", "20000000",
+            *youtube_auth(tmp), "--max-downloads", "1", "--max-filesize", "20000000",
             "--match-filter", f"duration > {minimum} & duration <= 900 & !is_live",
             "-f", selector, "--abort-on-unavailable-fragments", "--fragment-retries", "1",
             "--no-simulate", "--print", "after_move:%(title)s", "--fixup", "never",
             "-o", str(output), "--", source, timeout=timeout)
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
-            return None, youtube_error(errors)
+            reason = youtube_error(errors)
+            if os.getenv("YOUTUBE_COOKIES", "").strip() and "sign-in" in reason:
+                reason = "YouTube rejected the configured session. Ask the bot owner to check it."
+            return None, reason
         return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip()
 
 
