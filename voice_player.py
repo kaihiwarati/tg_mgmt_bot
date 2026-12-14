@@ -17,7 +17,7 @@ from telethon.sessions import StringSession
 
 TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
 GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
-         "with /play.\n\n/music · /queue · /pause · /resume · /skip · /end\n"
+         "with /play.\n\n/music · /queue · /pause · /resume · /skip · /autoplay · /end\n"
          "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
 
@@ -49,10 +49,11 @@ def valid_query(query):
 
 
 async def run_search(*args, timeout=45):
+    priority = ("nice", "-n", "18") if sys.platform.startswith("linux") and shutil.which("nice") else ()
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+        *priority, sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--quiet", "--no-progress", "--no-cache-dir", "--ignore-errors", "--force-ipv4",
-        "--socket-timeout", "8", "--retries", "1", "--extractor-retries", "1",
+        "--socket-timeout", "5", "--retries", "0", "--extractor-retries", "0",
         "--encoding", "utf-8", *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env={k: v for k, v in os.environ.items() if k.upper() in
@@ -87,7 +88,7 @@ class SignInRequired(PlayerNotice):
 async def youtube(query):
     try:
         data, title = await download("ytsearch3:" + valid_query(query),
-            "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 45)
+            "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 18)
     except asyncio.TimeoutError:
         raise PlayerNotice("YouTube timed out.")
     if not data:
@@ -118,11 +119,60 @@ def matches(query, entry):
     return bool(requested & actual) and requested <= (actual | words(artist))
 
 
+def artist_first(query):
+    parts = re.split(r"\s+by\s+", query, maxsplit=1, flags=re.I)
+    return " ".join(reversed(parts)) if len(parts) == 2 else query
+
+
+def track_key(title):
+    title = re.split(r"\s+(?:ft\.?|feat\.?|featuring)\s+", title, flags=re.I)[0]
+    title = re.sub(r"\([^)]*\)|\[[^]]*\]", "", title)
+    return words(title) - {"official", "video", "audio", "lyrics", "lyric", "music", "hd", "4k"}
+
+
+async def flat_titles(query, count):
+    raw, _ = await run_search("--flat-playlist", "--dump-json", "--",
+                              f"ytsearch{count}:" + valid_query(query), timeout=9)
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            if 60 <= float(row.get("duration") or 0) <= 600 and not row.get("is_live"):
+                yield row
+        except (ValueError, AttributeError, TypeError):
+            continue
+
+
+async def related(title, history):
+    # Find another song from the same artist, excluding versions of recent tracks.
+    parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+    artist = parts[0] if len(parts) == 2 else ""
+    if not artist:
+        async for row in flat_titles(title, 3):
+            name = row.get("title") or ""
+            if track_key(title) and track_key(title) <= words(name):
+                split = re.split(r"\s+[-–—]\s+", name, maxsplit=1)
+                artist = split[0] if len(split) == 2 else row.get("channel") or ""
+                if artist:
+                    break
+    if not artist or not words(artist):
+        return
+    async for row in flat_titles(artist + " official music video", 12):
+        candidate = row.get("title") or ""
+        key = track_key(candidate) - words(artist)
+        if not key or not words(artist) <= words(candidate + " " + (row.get("channel") or "")):
+            continue
+        if key & {"live", "cover", "remix", "karaoke", "reaction", "slowed", "mix", "playlist", "interview"}:
+            continue
+        if any(key == track_key(old) - words(artist) for old in history):
+            continue
+        return candidate if words(artist) <= words(candidate) else artist + " - " + candidate
+
+
 async def soundcloud(query):
     query = valid_query(query)
     try:
-        async with asyncio.timeout(65):
-            results, _ = await run_search("--flat-playlist", "--dump-json", "--", "scsearch8:" + query, timeout=20)
+        async with asyncio.timeout(22):
+            results, _ = await run_search("--flat-playlist", "--dump-json", "--", "scsearch12:" + artist_first(query), timeout=10)
             attempts = 0
             for line in results.splitlines():
                 try:
@@ -133,7 +183,7 @@ async def soundcloud(query):
                     continue
                 attempts += 1
                 data, title = await download(entry["webpage_url"],
-                    "bestaudio[format_id!*=preview][filesize<=?20000000]", 35, 40)
+                    "bestaudio[format_id!*=preview][filesize<=?20000000]", 35, 12)
                 if data:
                     return data, "SoundCloud · " + title
                 if attempts >= 3:
@@ -173,6 +223,10 @@ class Player:
         self.details = {}
         self.refresh = None
         self.retry_youtube = 0
+        self.autoplay = True
+        self.pending_auto = None
+        self.history = []
+        self.auto_note = ""
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
 
     def saved_path(self, name):
@@ -228,11 +282,18 @@ class Player:
             if self.user:
                 await self.user.disconnect()
 
+    def auto_row(self):
+        return [Button.inline("Autoplay: " + ("on" if self.autoplay else "off"), b"vc:autoplay")]
+
     def panel(self, chat, queue=False):
         close = [Button.inline("Close", b"vc:close")]
         if str(chat) != self.chat or not self.calls or not self.tracks:
             status = "Player offline in this chat." if str(chat) != self.chat or not self.calls else "Ready · Queue empty"
-            return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], close]
+            if self.pending_auto:
+                status = "Autoplay · Finding a related song…"
+            elif self.auto_note:
+                status = self.auto_note
+            return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], self.auto_row(), close]
         name, path = self.tracks[0]
         total, source, requester = self.details.get(path, (0, "Telegram", "Member"))
         count = len(self.tracks) - 1
@@ -240,7 +301,7 @@ class Player:
             lines = ["🎶  " + lettering("Play Queue"), "", "▶  " + name]
             lines.extend(f"{i}. {title}" for i, (title, _) in enumerate(self.tracks[1:], 1))
             if not count:
-                lines.append("No upcoming songs. Use /play to add one.")
+                lines.append("Autoplay will look for another song." if self.autoplay else "Use /play to add a song.")
             return "\n".join(lines), [[Button.inline("Now Playing", b"vc:panel")], close]
         elapsed = max(0, int((self.paused_at if self.paused else time.monotonic()) - self.started))
         elapsed = min(total, elapsed) if total else elapsed
@@ -255,7 +316,7 @@ class Player:
         toggle = ("Resume", b"vc:resume") if self.paused else ("Pause", b"vc:pause")
         return text, [[Button.inline(*toggle), Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end")],
                       [Button.inline("Loop: " + loop, b"vc:loop"), Button.inline("Shuffle", b"vc:shuffle"),
-                       Button.inline(f"Queue ({count})", b"vc:queue")], close]
+                       Button.inline(f"Queue ({count})", b"vc:queue")], self.auto_row(), close]
 
     async def update_panel(self, bot, chat, mid):
         from telethon.errors import MessageNotModifiedError
@@ -268,7 +329,7 @@ class Player:
                 pass
             except Exception:
                 return
-            if not self.tracks:
+            if not self.tracks and not self.pending_auto:
                 return
 
     async def prepare(self, msg, archive=False):
@@ -319,6 +380,8 @@ class Player:
         await self.calls.play(chat, stream, config=GroupCallConfig(auto_start=False))
         self.paused = False
         self.started = time.monotonic()
+        self.history = (self.history + [self.tracks[0][0]])[-20:]
+        self.auto_note = ""
 
     async def clear(self, chat):
         try:
@@ -333,10 +396,51 @@ class Player:
             self.folder.cleanup()
             self.folder = None
 
+    def cancel_auto(self):
+        if self.pending_auto:
+            self.pending_auto.cancel()
+            self.pending_auto = None
+        self.auto_note = ""
+
+    async def continue_radio(self, chat, title):
+        task = asyncio.current_task()
+        try:
+            async with asyncio.timeout(45):
+                query = await related(title, self.history + [title])
+                if not query:
+                    raise PlayerNotice("No related song")
+                data, name = await self.find_song(query, None, self.generation)
+            async with self.lock:
+                if task is not self.pending_auto or self.tracks or self.searching:
+                    return
+                source = "SoundCloud" if name.startswith("SoundCloud · ") else "YouTube"
+                name = name.removeprefix("SoundCloud · ")
+                if any(track_key(name) == track_key(old) for old in self.history):
+                    raise PlayerNotice("Repeat")
+                name, path = await self.encode(data, name)
+                self.details[path] = (duration(path), source, "Aviku · Autoplay")
+                self.tracks.append((name, path))
+                await self.play(chat)
+        except Exception as exc:
+            print("Autoplay:", type(exc).__name__)
+            async with self.lock:
+                if task is self.pending_auto:
+                    await self.clear(chat)
+                    self.auto_note = "Autoplay stopped · No playable match. Try /play."
+        finally:
+            if self.pending_auto is task:
+                self.pending_auto = None
+
     async def advance(self, chat, natural=False):
         if natural and self.loop:
             return await self.play(chat)
         if len(self.tracks) == 1:
+            if natural and self.autoplay and not self.searching:
+                title, path = self.tracks.pop()
+                self.details.pop(path, None)
+                path.unlink(missing_ok=True)
+                self.pending_auto = asyncio.create_task(self.continue_radio(chat, title))
+                return
             return await self.clear(chat)
         _, old = self.tracks.pop(0)
         self.details.pop(old, None)
@@ -346,10 +450,28 @@ class Player:
     async def find_song(self, query, event, generation):
         query = valid_query(query)
         if time.monotonic() < self.retry_youtube:
-            await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
-            return await soundcloud(query)
+            if event:
+                await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
+            try:
+                return await soundcloud(query)
+            except PlayerNotice:
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                return await youtube(query)
 
-        await event.reply("🩷  Searching for a full track…", parse_mode=None)
+        if event:
+            await event.reply("🩷  Searching for a full track…", parse_mode=None)
+        # Avoid two simultaneous downloaders competing with voice playback.
+        if self.tracks:
+            try:
+                async with asyncio.timeout(12):
+                    return await youtube(query)
+            except (PlayerNotice, asyncio.TimeoutError) as exc:
+                if isinstance(exc, SignInRequired):
+                    self.retry_youtube = time.monotonic() + 900
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                return await soundcloud(query)
         yt = asyncio.create_task(youtube(query))
         tasks = [yt]
         try:
@@ -381,6 +503,17 @@ class Player:
 
     async def control(self, chat, action, event):
         found = None
+        if action in ("autoplay", "end", "play", "skip"):
+            async with self.lock:
+                if action == "autoplay":
+                    self.autoplay = not self.autoplay
+                if self.pending_auto:
+                    self.cancel_auto()
+                    await self.clear(chat)
+                    if action in ("end", "skip"):
+                        return
+                if action == "autoplay":
+                    return
         if action == "end":
             self.generation += 1
             if not self.tracks and self.searching:
@@ -515,14 +648,14 @@ def register(bot, command, is_admin, api_id, api_hash):
         if str(chat) == player.chat and (action != "queue" or button):
             if player.refresh:
                 player.refresh.cancel()
-            if action != "queue" and player.tracks:
+            if action != "queue" and (player.tracks or player.pending_auto):
                 player.refresh = asyncio.create_task(player.update_panel(bot, chat, mid))
 
-    @bot.on(command(pattern=r"^/(music|queue|play|pause|resume|skip|end|loop|shuffle)(?:@\w+)?(?:\s+.*)?$"))
+    @bot.on(command(pattern=r"^/(music|queue|play|pause|resume|skip|end|loop|autoplay|shuffle)(?:@\w+)?(?:\s+.*)?$"))
     async def music_command(event):
         await handle(event, event.pattern_match.group(1).lower())
 
-    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music|loop|shuffle|panel|close)$")))
+    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music|loop|autoplay|shuffle|panel|close)$")))
     async def music_button(event):
         action = event.data.decode().split(":")[1]
         if action == "music":
