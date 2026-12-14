@@ -1,5 +1,6 @@
 """Voice playback for one explicitly selected Telegram group."""
 import asyncio
+from dataclasses import dataclass
 import os
 import re
 import tempfile
@@ -39,6 +40,11 @@ def youtube_error(stderr):
         if any(word in error for word in keywords):
             return reason
     return "No playable YouTube match within 15 minutes and 20 MB"
+
+
+@dataclass(frozen=True)
+class Request:
+    requester: str
 
 
 def valid_query(query):
@@ -225,6 +231,7 @@ class Player:
         self.retry_youtube = 0
         self.autoplay = True
         self.pending_auto = None
+        self.loading = None
         self.history = []
         self.auto_note = ""
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
@@ -269,7 +276,7 @@ class Player:
                     return
                 first = self.tracks[0]
                 async with self.lock:
-                    if self.tracks and self.tracks[0] is first:
+                    if self.tracks and self.tracks[0] is first and not self.loading:
                         try:
                             await self.advance(update.chat_id, natural=True)
                         except Exception:
@@ -298,11 +305,15 @@ class Player:
         total, source, requester = self.details.get(path, (0, "Telegram", "Member"))
         count = len(self.tracks) - 1
         if queue:
-            lines = ["🎶  " + lettering("Play Queue"), "", "▶  " + name]
+            lines = ["🎶  " + lettering("Play Queue"), "", ("⌛ " if self.loading else "▶  ") + name]
             lines.extend(f"{i}. {title}" for i, (title, _) in enumerate(self.tracks[1:], 1))
             if not count:
                 lines.append("Autoplay will look for another song." if self.autoplay else "Use /play to add a song.")
             return "\n".join(lines), [[Button.inline("Now Playing", b"vc:panel")], close]
+        if isinstance(path, Request):
+            return (f"🖤  Finding your track…\n🎶 {name}\nRequested by {path.requester} · Queue {count}",
+                    [[Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end"),
+                      Button.inline("Queue", b"vc:queue")], close])
         elapsed = max(0, int((self.paused_at if self.paused else time.monotonic()) - self.started))
         elapsed = min(total, elapsed) if total else elapsed
         filled = min(10, int(10 * elapsed / total)) if total else 0
@@ -313,6 +324,8 @@ class Player:
                 f"• Track: {name}\n• Progress: {clock(elapsed)} {bar} {clock(total) if total else '—'}\n"
                 f"• Status: {status} · Loop: {loop} · Queue: {count}\n"
                 f"• Source: {source}\n• Requested by: {requester}")
+        if count:
+            text += "\n🩷 Up next · " + self.tracks[1][0][:100]
         toggle = ("Resume", b"vc:resume") if self.paused else ("Pause", b"vc:pause")
         return text, [[Button.inline(*toggle), Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end")],
                       [Button.inline("Loop: " + loop, b"vc:loop"), Button.inline("Shuffle", b"vc:shuffle"),
@@ -384,6 +397,7 @@ class Player:
         self.auto_note = ""
 
     async def clear(self, chat):
+        self.cancel_loading()
         try:
             await self.calls.leave_call(chat)
         except Exception as exc:
@@ -431,7 +445,42 @@ class Player:
             if self.pending_auto is task:
                 self.pending_auto = None
 
+    def cancel_loading(self):
+        if self.loading:
+            self.loading.cancel()
+            self.loading = None
+
+    async def resolve_next(self, chat, query, request):
+        task = asyncio.current_task()
+        try:
+            async with asyncio.timeout(60):
+                data, title = await self.lookup(query, None, self.generation)
+            async with self.lock:
+                if self.loading is not task:
+                    return
+                name, path = await self.encode(data, title)
+                source = "YouTube"
+                if name.startswith(("SoundCloud · ", "Saved · ")):
+                    source, name = name.split(" · ", 1)
+                self.details[path] = (duration(path), source, request.requester)
+                self.tracks[0] = (name, path)
+                await self.play(chat)
+                self.loading = None
+        except Exception as exc:
+            print("Queued track:", type(exc).__name__)
+            async with self.lock:
+                if self.loading is not task:
+                    return
+                self.loading = None
+                try:
+                    await self.advance(chat)
+                except Exception:
+                    await self.clear(chat)
+                if not self.tracks:
+                    self.auto_note = "Couldn't play the queued track. Try /play again."
+
     async def advance(self, chat, natural=False):
+        self.cancel_loading()
         if natural and self.loop:
             return await self.play(chat)
         if len(self.tracks) == 1:
@@ -443,9 +492,21 @@ class Player:
                 return
             return await self.clear(chat)
         _, old = self.tracks.pop(0)
-        self.details.pop(old, None)
-        await self.play(chat)
-        old.unlink(missing_ok=True)
+        if not isinstance(old, Request):
+            self.details.pop(old, None)
+            old.unlink(missing_ok=True)
+        query, item = self.tracks[0]
+        if isinstance(item, Request):
+            self.paused = False
+            self.loading = asyncio.create_task(self.resolve_next(chat, query, item))
+        else:
+            await self.play(chat)
+
+    async def lookup(self, query, event, generation):
+        saved = self.saved_path(query)
+        if saved.is_file():
+            return await asyncio.to_thread(saved.read_bytes), "Saved · " + query.title()
+        return await self.find_song(query, event, generation)
 
     async def find_song(self, query, event, generation):
         query = valid_query(query)
@@ -462,7 +523,7 @@ class Player:
         if event:
             await event.reply("🩷  Searching for a full track…", parse_mode=None)
         # Avoid two simultaneous downloaders competing with voice playback.
-        if self.tracks:
+        if self.tracks and not self.loading:
             try:
                 async with asyncio.timeout(12):
                     return await youtube(query)
@@ -520,6 +581,16 @@ class Player:
                 return
         if action == "play":
             words = (getattr(event, "raw_text", "") or "").split(maxsplit=1)
+            sender = await event.get_sender() if hasattr(event, "get_sender") else None
+            requester = " ".join((getattr(sender, "first_name", None) or "Member").split())[:32]
+            if len(words) == 2:
+                query = valid_query(words[1])
+                async with self.lock:
+                    if len(self.tracks) >= 8:
+                        raise PlayerNotice("Queue full. Skip a track first.")
+                    if self.tracks:
+                        self.tracks.append((query, Request(requester)))
+                        return
             if self.searching:
                 raise PlayerNotice("A music search is already in progress.")
             if len(words) == 2:
@@ -528,11 +599,7 @@ class Player:
                 generation = self.generation
                 self.searching = True
                 try:
-                    saved = self.saved_path(words[1])
-                    if saved.is_file():
-                        found = (await asyncio.to_thread(saved.read_bytes), "Saved · " + " ".join(words[1].split()).title())
-                    else:
-                        found = await self.find_song(words[1], event, generation)
+                    found = await self.lookup(query, event, generation)
                 finally:
                     self.searching = False
         async with self.lock:
@@ -546,8 +613,6 @@ class Player:
                 source = "YouTube" if found else "Telegram"
                 if found and name.startswith(("SoundCloud · ", "Saved · ")):
                     source, name = name.split(" · ", 1)
-                sender = await event.get_sender() if hasattr(event, "get_sender") else None
-                requester = " ".join((getattr(sender, "first_name", None) or "Member").split())[:32]
                 self.details[path] = (duration(path), source, requester)
                 self.tracks.append((name, path))
                 if len(self.tracks) == 1:
@@ -566,6 +631,8 @@ class Player:
                 except Exception:
                     await self.clear(chat)
                     raise
+            elif self.loading and action in ("pause", "resume"):
+                raise PlayerNotice("Please wait for the track to start.")
             elif action == "loop":
                 self.loop = not self.loop
             elif action == "shuffle":
@@ -666,3 +733,4 @@ def register(bot, command, is_admin, api_id, api_hash):
     async def start():
         await player.connect(api_id, api_hash)
     return start
+
