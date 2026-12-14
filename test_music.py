@@ -252,16 +252,28 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
              patch("voice_player.download", AsyncMock(side_effect=[(None,"unavailable"),(b"track","Song")])):
             self.assertEqual(await soundcloud("Song"), (b"track", "SoundCloud · Song"))
 
-    async def test_artist_radio_filters_repeats(self):
-        from unittest.mock import patch
-        from voice_player import related
-        async def titles(query, count):
-            for song in ("Baby (Official Video)", "Sorry Remix", "Love Yourself", "Sorry"):
-                yield {"title": "Justin Bieber - " + song}
-        with patch("voice_player.flat_titles", titles):
-            name = await related("Justin Bieber - Baby ft. Ludacris",
-                ["Baby", "Justin Bieber - Love Yourself"])
-            self.assertEqual(name, "Justin Bieber - Sorry")
+    def test_language_radio(self):
+        from voice_player import radio_choices, HITS
+        for seed in ["Arijit Singh - Kesariya", "Tum Hi Ho", "Chaleya", "Saiyaara"]:
+            hits = radio_choices(seed, ["Arijit Singh - Shayad (Official Video)"])
+            self.assertTrue(hits and set(hits) <= set(HITS["Hindi"]))
+            self.assertNotIn("Arijit Singh - Shayad", hits)
+        hits = radio_choices("Justin Bieber baby", ["Shape of You"])
+        self.assertTrue(hits and set(hits) <= set(HITS["English"]))
+        self.assertNotIn("Ed Sheeran - Shape of You", hits)
+
+    async def test_radio_retries(self):
+        p = self.p
+        p.tracks = [("Kesariya", Mock())]
+        p.play = AsyncMock()
+        p.lookup = AsyncMock(side_effect=[PlayerNotice("Unavailable"), (b"x","Kesariya"),
+                                          (b"ok","Tum Hi Ho")])
+        p.encode = AsyncMock(return_value=("Tum Hi Ho", Mock()))
+        await p.advance(-5, natural=True)
+        self.assertIn("Hindi", p.panel(-5)[0])
+        await p.pending_auto
+        self.assertEqual(p.lookup.await_count, 3)
+        p.play.assert_awaited_once()
 
     async def test_radio_plays_on_natural_end(self):
         from unittest.mock import patch
@@ -270,7 +282,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         p.play = AsyncMock()
         p.find_song = AsyncMock(return_value=(b"audio", "Singer - Second"))
         p.encode = AsyncMock(return_value=("Singer - Second", Mock()))
-        with patch("voice_player.related", AsyncMock(return_value="Singer - Second")):
+        with patch("voice_player.radio_choices", return_value=["Singer - Second"]):
             await p.advance(-5, natural=True)
             await p.pending_auto
         self.assertEqual(p.tracks[0][0], "Singer - Second")
@@ -293,7 +305,7 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         p = self.p
         p.tracks = [("First", Mock())]
-        with patch("voice_player.related", AsyncMock(return_value="Next")):
+        with patch("voice_player.radio_choices", return_value=["Next"]):
             await p.advance(-5, natural=True)
             job = p.pending_auto
             await p.control(-5, "end", None)
