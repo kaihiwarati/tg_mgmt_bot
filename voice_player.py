@@ -6,6 +6,7 @@ import tempfile
 import shutil
 import time
 import random
+import sqlite3
 import hashlib
 import sys
 from pathlib import Path
@@ -119,6 +120,37 @@ class Player:
         self.details = {}
         self.refresh = None
         self.library = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "data")) / "music" / self.chat
+
+    def youtube_cache(self, query, track=None):
+        """Private per-group cache. Disk failures must never block playback."""
+        key = hashlib.sha256(valid_query(query).casefold().encode()).hexdigest()
+        now = int(time.time())
+        try:
+            self.library.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.library / "youtube.sqlite", timeout=1)
+            try:
+                with db:
+                    db.execute("CREATE TABLE IF NOT EXISTS tracks (key TEXT PRIMARY KEY, "
+                               "created INTEGER, title TEXT, digest BLOB, audio BLOB)")
+                    db.execute("DELETE FROM tracks WHERE created <= ?", (now - 86400,))
+                    if track is None:
+                        row = db.execute("SELECT audio, title, digest FROM tracks WHERE key=?", (key,)).fetchone()
+                        if row and hashlib.sha256(row[0]).digest() == row[2]:
+                            return row[:2]
+                        if row:
+                            db.execute("DELETE FROM tracks WHERE key=?", (key,))
+                    else:
+                        audio, title = track
+                        if 0 < len(audio) <= 20_000_000 and shutil.disk_usage(self.library).free > 70_000_000:
+                            db.execute("DELETE FROM tracks WHERE key=?", (key,))
+                            db.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks "
+                                       "ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 4)")
+                            db.execute("INSERT INTO tracks VALUES (?, ?, ?, ?, ?)",
+                                       (key, now, title, hashlib.sha256(audio).digest(), audio))
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error) as exc:
+            print("YouTube cache unavailable:", type(exc).__name__)
 
     def saved_path(self, name):
         key = " ".join(name.casefold().split())
@@ -297,6 +329,8 @@ class Player:
 
     async def control(self, chat, action, event):
         found = None
+        cached = False
+        saved_request = False
         if action == "end":
             self.generation += 1
             if not self.tracks and self.searching:
@@ -319,7 +353,10 @@ class Player:
                             raise PlayerNotice("Saved track not found. Try /play song name for YouTube.")
                         found = (await asyncio.to_thread(saved.read_bytes), "Saved · " + title.title())
                     else:
-                        found = await self.find_song(words[1], event, generation)
+                        found = await asyncio.to_thread(self.youtube_cache, words[1])
+                        cached = found is not None
+                        if not cached:
+                            found = await self.find_song(words[1], event, generation)
                 finally:
                     self.searching = False
         async with self.lock:
@@ -331,6 +368,10 @@ class Player:
                 track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
                 name, path = track
                 source = "YouTube" if found else "Telegram"
+                if cached:
+                    source = "YouTube · cached"
+                elif found and not saved_request:
+                    await asyncio.to_thread(self.youtube_cache, words[1], found)
                 if found and saved_request:
                     source, name = "Saved", name.removeprefix("Saved · ")
                 sender = await event.get_sender() if hasattr(event, "get_sender") else None
