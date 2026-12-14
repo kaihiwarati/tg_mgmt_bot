@@ -33,7 +33,7 @@ from telethon.tl.functions.messages import EditChatDefaultBannedRightsRequest
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BOT_NAME = os.getenv("BOT_NAME", "Aviku")
+BOT_NAME = "Aviku"
 SUPERADMINS = {int(x) for x in os.getenv("SUPERADMINS", "").split(",") if x.strip().isdigit()}
 LOG_CHANNEL = os.getenv("LOG_CHANNEL", "").strip()
 LOG_CHANNEL_ID = int(LOG_CHANNEL) if LOG_CHANNEL.lstrip("-").isdigit() else None
@@ -1213,9 +1213,10 @@ HELP_PAGES = {
     ]),
     11: ("🎮 Games", [
         "/music — Voice chat player",
-        "/play — Reply to audio",
+        "/play — Song title or reply to audio",
         "/queue /pause /resume /skip /end",
         "/loop /shuffle — Repeat or mix",
+        "/autoplay — Toggle related songs after the queue",
         "/games — Open the arcade",
         "/math — Quick Math",
         "/scramble — Word Scramble",
@@ -4784,11 +4785,11 @@ async def cmd_profile(event):
         if cprof and cprof["custom_name"]:
             couple_name = cprof["custom_name"]
 
-    # ── Build catcher card ──
+    # ── Build Aviku card ──
     ARROW = "⟶"
     lines = []
     lines.append("┏━━━━━━━━━━━━━━━━━━━━━━━━━┓")
-    lines.append("┃  ✨  **CATCHER PROFILE**  ✨  ┃")
+    lines.append("┃  ✨  **AVIKU PROFILE**  ✨  ┃")
     lines.append("┗━━━━━━━━━━━━━━━━━━━━━━━━━┛")
     lines.append("")
 
