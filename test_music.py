@@ -11,6 +11,11 @@ from telethon import events
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        import os
+        from unittest.mock import patch
+        env = patch.dict(os.environ, YOUTUBE_COOKIES="")
+        env.start()
+        self.addCleanup(env.stop)
         self.p = Player()
         import tempfile
         from pathlib import Path
@@ -189,3 +194,37 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PlayerNotice):
                 await self.p.control(-5, "play", event)
         self.assertIsNone(self.p.youtube_cache("Test"))
+
+    async def test_youtube_session_is_scoped_and_removed(self):
+        import os
+        from pathlib import Path
+        from unittest.mock import patch
+        from voice_player import youtube
+        export = ("# Netscape HTTP Cookie File\n"
+                  ".example.com\tTRUE\t/\tTRUE\t0\tOTHER\tunrelated\n"
+                  "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tTEST\tfake-value\n")
+        jars = []
+        async def launch(*args, **kwargs):
+            jar = Path(args[args.index("--cookies")+1])
+            jars.append(jar)
+            self.assertIn("fake-value", jar.read_text())
+            self.assertNotIn("unrelated", jar.read_text())
+            self.assertNotIn("YOUTUBE_COOKIES", kwargs["env"])
+            self.assertNotIn("fake-value", repr(args))
+            return NS(returncode=1, communicate=AsyncMock(return_value=(b"", b"sign in fake-value")))
+        with patch.dict(os.environ, YOUTUBE_COOKIES=export), patch("asyncio.create_subprocess_exec", launch):
+            with self.assertRaisesRegex(PlayerNotice, "rejected the configured session") as error:
+                await youtube("Artist Song")
+            self.assertNotIn("fake-value", str(error.exception))
+            self.assertFalse(jars[0].exists())
+
+    async def test_invalid_youtube_session_never_sent(self):
+        import os
+        from unittest.mock import patch
+        from voice_player import youtube
+        for raw in ("bad", ".youtube.com.example.com\tTRUE\t/\tTRUE\t0\tTEST\tfake",
+                    ".youtube.com\tTRUE\t/\tTRUE\t1\tTEST\tfake"):
+            with patch.dict(os.environ, YOUTUBE_COOKIES=raw), patch("voice_player.run_search") as search:
+                with self.assertRaisesRegex(PlayerNotice, "invalid or expired"):
+                    await youtube("Artist Song")
+                search.assert_not_called()
