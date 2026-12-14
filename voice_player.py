@@ -73,10 +73,38 @@ async def run_search(*args, timeout=45):
             await proc.wait()
 
 
-async def download(source, selector, minimum, timeout):
+def dedicated_cookies():
+    # Accept a separate, explicitly configured Netscape export. Never load
+    # browser profiles or forward other sites' sessions to the downloader.
+    raw = os.getenv("AVIKU_YOUTUBE_COOKIES", "")
+    rows = []
+    for line in raw.splitlines():
+        fields = line.removeprefix("#HttpOnly_").split("\t")
+        if len(fields) != 7:
+            continue
+        domain, subdomains, path, secure, expiry, name, value = fields
+        if (domain.lower() not in {".youtube.com", "youtube.com", "www.youtube.com"}
+                or subdomains not in {"TRUE", "FALSE"} or secure not in {"TRUE", "FALSE"}
+                or not path.startswith("/") or not name or not value or "\0" in line
+                or not re.fullmatch(r"[0-9]{1,12}", expiry)
+                or (int(expiry) and int(expiry) <= time.time())):
+            continue
+        rows.append(line)
+    return "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n" if rows else ""
+
+
+async def download(source, selector, minimum, timeout, *, cookies=""):
     with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
         output = Path(tmp) / "track"
+        auth = ()
+        if cookies and source.startswith("ytsearch"):
+            jar = Path(tmp) / "session.txt"
+            with os.fdopen(os.open(jar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           "w", encoding="utf8", newline="\n") as stream:
+                stream.write(cookies)
+            auth = ("--cookies", str(jar))
         result, errors = await run_search(
+            *auth,
             "--max-downloads", "1", "--max-filesize", "20000000",
             "--match-filter", f"duration > {minimum} & duration <= 900 & !is_live",
             "-f", selector, "--abort-on-unavailable-fragments", "--fragment-retries", "1",
@@ -91,10 +119,10 @@ class SignInRequired(PlayerNotice):
     pass
 
 
-async def youtube(query):
+async def youtube(query, *, cookies=""):
     try:
         data, title = await download("ytsearch3:" + valid_query(query),
-            "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 18)
+            "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 18, cookies=cookies)
     except asyncio.TimeoutError:
         raise PlayerNotice("YouTube timed out.")
     if not data:
@@ -241,6 +269,8 @@ class Player:
         self.details = {}
         self.refresh = None
         self.retry_youtube = 0
+        self.auth_retry_at = 0
+        self.song_cache = {}
         self.radio_lang = "English"
         self.autoplay = True
         self.pending_auto = None
@@ -529,7 +559,20 @@ class Player:
         saved = self.saved_path(query)
         if saved.is_file():
             return await asyncio.to_thread(saved.read_bytes), "Saved · " + query.title()
-        return await self.find_song(query, event, generation)
+        key = " ".join(query.casefold().split())
+        now = time.monotonic()
+        self.song_cache = {k: v for k, v in self.song_cache.items() if v[0] > now}
+        if key in self.song_cache:
+            _, data, name = self.song_cache[key]
+            return data, name
+        data, name = await self.find_song(query, event, generation)
+        if self.user and generation == self.generation and not name.startswith("SoundCloud · "):
+            # Per-player memory only. Bound the total compressed audio to 20 MB.
+            while self.song_cache and sum(len(v[1]) for v in self.song_cache.values()) + len(data) > 20_000_000:
+                self.song_cache.pop(next(iter(self.song_cache)))
+            if 0 < len(data) <= 20_000_000:
+                self.song_cache[key] = (time.monotonic() + 1800, data, name)
+        return data, name
 
     async def relay_audio(self, query, generation):
         # The private Telegram Serverless handler accepts only /audio VIDEO_ID.
@@ -582,6 +625,23 @@ class Player:
                 print("Music relay:", type(exc).__name__)
             if generation != self.generation:
                 raise PlayerNotice("Search cancelled.")
+        cookies = dedicated_cookies()
+        if cookies and time.monotonic() >= self.auth_retry_at:
+            try:
+                return await youtube(query)
+            except SignInRequired as exc:
+                if generation != self.generation:
+                    raise PlayerNotice("Search cancelled.")
+                if "sign-in" in str(exc):
+                    try:
+                        return await youtube(query, cookies=cookies)
+                    except (PlayerNotice, OSError):
+                        self.auth_retry_at = time.monotonic() + 900
+            except PlayerNotice:
+                pass
+            if generation != self.generation:
+                raise PlayerNotice("Search cancelled.")
+            return await soundcloud(query)
         if time.monotonic() < self.retry_youtube:
             if event:
                 await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
