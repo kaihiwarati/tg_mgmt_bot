@@ -12,6 +12,11 @@ from telethon import events
 class MusicTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.p = Player()
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.p.library = Path(tmp.name)
         self.p.chat = "-5"
         self.p.calls = AsyncMock()
 
@@ -151,3 +156,36 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
                 await self.p.control(-5, "play", e)
             saved.assert_not_called()
             search.assert_awaited_once_with("Artist Song")
+
+    async def test_repeat_uses_private_cache_after_restart(self):
+        from unittest.mock import patch
+        event = NS(raw_text="/play Artist Song", reply=AsyncMock())
+        with patch("voice_player.youtube", AsyncMock(return_value=(b"audio", "Title"))) as yt:
+            for p in (self.p, Player()):
+                p.library = self.p.library
+                p.play = AsyncMock()
+                path = Mock()
+                p.encode = AsyncMock(return_value=("Title", path))
+                await p.control(-5, "play", event)
+                event.raw_text = "/play ARTIST   song"
+            yt.assert_awaited_once()
+            self.assertEqual(p.details[path][1], "YouTube · cached")
+
+    async def test_cache_limits(self):
+        from unittest.mock import patch
+        cache = self.p.youtube_cache
+        for n in range(6):
+            cache(str(n), (b"data", "Song"))
+        self.assertIsNone(cache("0"))
+        self.assertEqual(cache("5"), (b"data", "Song"))
+        with patch("voice_player.time.time", return_value=9999999999):
+            self.assertIsNone(cache("5"))
+
+    async def test_failed_decode_is_not_cached(self):
+        from unittest.mock import patch
+        event = NS(raw_text="/play Test", reply=AsyncMock())
+        self.p.encode = AsyncMock(side_effect=PlayerNotice("invalid"))
+        with patch("voice_player.youtube", AsyncMock(return_value=(b"bad", "Title"))):
+            with self.assertRaises(PlayerNotice):
+                await self.p.control(-5, "play", event)
+        self.assertIsNone(self.p.youtube_cache("Test"))
