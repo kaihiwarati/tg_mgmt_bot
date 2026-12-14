@@ -183,3 +183,61 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         with patch("voice_player.run_search", AsyncMock(return_value=(output, b""))), \
              patch("voice_player.download", AsyncMock(side_effect=[(None,"unavailable"),(b"track","Song")])):
             self.assertEqual(await soundcloud("Song"), (b"track", "SoundCloud · Song"))
+
+    async def test_artist_radio_filters_repeats(self):
+        from unittest.mock import patch
+        from voice_player import related
+        async def titles(query, count):
+            for song in ("Baby (Official Video)", "Sorry Remix", "Love Yourself", "Sorry"):
+                yield {"title": "Justin Bieber - " + song}
+        with patch("voice_player.flat_titles", titles):
+            name = await related("Justin Bieber - Baby ft. Ludacris",
+                ["Baby", "Justin Bieber - Love Yourself"])
+            self.assertEqual(name, "Justin Bieber - Sorry")
+
+    async def test_radio_plays_on_natural_end(self):
+        from unittest.mock import patch
+        p = self.p
+        p.tracks = [("Singer - First", Mock())]
+        p.play = AsyncMock()
+        p.find_song = AsyncMock(return_value=(b"audio", "Singer - Second"))
+        p.encode = AsyncMock(return_value=("Singer - Second", Mock()))
+        with patch("voice_player.related", AsyncMock(return_value="Singer - Second")):
+            await p.advance(-5, natural=True)
+            await p.pending_auto
+        self.assertEqual(p.tracks[0][0], "Singer - Second")
+        p.play.assert_awaited_once()
+        self.assertIn("Autoplay", p.panel(-5)[0])
+
+    async def test_radio_off_and_manual_priority(self):
+        p = self.p
+        p.play = AsyncMock()
+        p.tracks = [("First", Mock()), ("Manual", Mock())]
+        await p.advance(-5, natural=True)
+        self.assertEqual(p.tracks[0][0], "Manual")
+        self.assertIsNone(p.pending_auto)
+        await p.control(-5, "autoplay", None)
+        await p.advance(-5, natural=True)
+        self.assertFalse(p.tracks)
+        self.assertIsNone(p.pending_auto)
+
+    async def test_stop_cancels_radio(self):
+        from unittest.mock import patch
+        p = self.p
+        p.tracks = [("First", Mock())]
+        with patch("voice_player.related", AsyncMock(return_value="Next")):
+            await p.advance(-5, natural=True)
+            job = p.pending_auto
+            await p.control(-5, "end", None)
+            await asyncio.gather(job, return_exceptions=True)
+        self.assertTrue(job.cancelled())
+        self.assertIsNone(p.pending_auto)
+        self.assertFalse(p.tracks)
+
+    async def test_playing_serializes_search(self):
+        from unittest.mock import patch
+        p = self.p
+        p.tracks = [("First", Mock())]
+        with patch("voice_player.youtube", AsyncMock(side_effect=asyncio.TimeoutError)), \
+             patch("voice_player.soundcloud", AsyncMock(return_value=(b"ok", "SoundCloud · Second"))):
+            self.assertEqual((await p.find_song("Second", None, 0))[0], b"ok")
