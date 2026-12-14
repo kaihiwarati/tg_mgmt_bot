@@ -148,30 +148,42 @@ async def flat_titles(query, count):
             continue
 
 
-async def related(title, history):
-    # Find another song from the same artist, excluding versions of recent tracks.
-    parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
-    artist = parts[0] if len(parts) == 2 else ""
-    if not artist:
-        async for row in flat_titles(title, 3):
-            name = row.get("title") or ""
-            if track_key(title) and track_key(title) <= words(name):
-                split = re.split(r"\s+[-–—]\s+", name, maxsplit=1)
-                artist = split[0] if len(split) == 2 else row.get("channel") or ""
-                if artist:
-                    break
-    if not artist or not words(artist):
-        return
-    async for row in flat_titles(artist + " official music video", 12):
-        candidate = row.get("title") or ""
-        key = track_key(candidate) - words(artist)
-        if not key or not words(artist) <= words(candidate + " " + (row.get("channel") or "")):
-            continue
-        if key & {"live", "cover", "remix", "karaoke", "reaction", "slowed", "mix", "playlist", "interview"}:
-            continue
-        if any(key == track_key(old) - words(artist) for old in history):
-            continue
-        return candidate if words(artist) <= words(candidate) else artist + " - " + candidate
+HITS = {
+    "English": ("Ed Sheeran - Shape of You", "The Weeknd - Blinding Lights",
+                "Justin Bieber - Sorry", "Adele - Rolling in the Deep",
+                "Bruno Mars - Just the Way You Are", "Ed Sheeran - Perfect",
+                "Taylor Swift - Blank Space", "Coldplay - Yellow",
+                "OneRepublic - Counting Stars", "Dua Lipa - Levitating"),
+    "Hindi": ("Arijit Singh - Tum Hi Ho", "Arijit Singh - Kesariya",
+              "Atif Aslam - Tera Hone Laga Hoon", "Arijit Singh - Channa Mereya",
+              "Jubin Nautiyal - Raataan Lambiyan", "Arijit Singh - Apna Bana Le",
+              "Mohit Chauhan - Tum Se Hi", "Arijit Singh - Shayad",
+              "Atif Aslam - Jeena Jeena", "KK - Zara Sa"),
+}
+
+
+def radio_language(title):
+    text = " " + " ".join(re.findall(r"\w+", title.casefold())) + " "
+    hints = ("hindi", "bollywood", "arijit", "atif aslam", "jubin", "shreya ghoshal",
+             "sonu nigam", "pritam", "vishal mishra", "mohit chauhan", "t series",
+             "tum", "dil", "tera", "teri", "mera", "meri", "pyar", "pyaar", "ishq",
+             "hai", "mujhe", "tujhe", "saiyaara", "chaleya", "tujh", "kya", "sanam")
+    if re.search(r"[\u0900-\u097f]", title) or any(f" {h} " in text for h in hints):
+        return "Hindi"
+    if any(track_key(song.split(" - ")[1]) <= words(title) for song in HITS["Hindi"]):
+        return "Hindi"
+    return "English"
+
+
+def radio_choices(title, history):
+    hits = HITS[radio_language(title)]
+    # Prefer a different artist and avoid the six most recent songs, even
+    # when a provider adds a channel name or an official-video suffix.
+    recent = [track_key(t) for t in (history + [title])[-7:]]
+    choices = [hit for hit in hits if not any(
+        track_key(hit.split(" - ")[1]) <= old for old in recent)]
+    random.shuffle(choices)
+    return sorted(choices, key=lambda hit: words(hit.split(" - ")[0]) <= words(title))
 
 
 async def soundcloud(query):
@@ -229,6 +241,7 @@ class Player:
         self.details = {}
         self.refresh = None
         self.retry_youtube = 0
+        self.radio_lang = "English"
         self.autoplay = True
         self.pending_auto = None
         self.loading = None
@@ -297,7 +310,7 @@ class Player:
         if str(chat) != self.chat or not self.calls or not self.tracks:
             status = "Player offline in this chat." if str(chat) != self.chat or not self.calls else "Ready · Queue empty"
             if self.pending_auto:
-                status = "Autoplay · Finding a related song…"
+                status = "Autoplay · Finding a popular " + self.radio_lang + " song…"
             elif self.auto_note:
                 status = self.auto_note
             return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], self.auto_row(), close]
@@ -419,11 +432,18 @@ class Player:
     async def continue_radio(self, chat, title):
         task = asyncio.current_task()
         try:
-            async with asyncio.timeout(45):
-                query = await related(title, self.history + [title])
-                if not query:
-                    raise PlayerNotice("No related song")
-                data, name = await self.find_song(query, None, self.generation)
+            recent = [track_key(t) for t in self.history[-6:] + [title]]
+            for query in radio_choices(title, self.history)[:4]:
+                try:
+                    async with asyncio.timeout(32):
+                        data, name = await self.lookup(query, None, self.generation)
+                    actual = name.split(" · ", 1)[-1]
+                    if track_key(actual) not in recent:
+                        break
+                except (PlayerNotice, asyncio.TimeoutError, OSError):
+                    continue
+            else:
+                raise PlayerNotice("Providers unavailable")
             async with self.lock:
                 if task is not self.pending_auto or self.tracks or self.searching:
                     return
@@ -431,8 +451,8 @@ class Player:
                 if name.startswith("YouTube Relay · "):
                     source = "YouTube Relay"
                 name = name.removeprefix(source + " · ")
-                if any(track_key(name) == track_key(old) for old in self.history):
-                    raise PlayerNotice("Repeat")
+                if name.startswith("Saved · "):
+                    source, name = name.split(" · ", 1)
                 name, path = await self.encode(data, name)
                 self.details[path] = (duration(path), source, "Aviku · Autoplay")
                 self.tracks.append((name, path))
@@ -442,7 +462,7 @@ class Player:
             async with self.lock:
                 if task is self.pending_auto:
                     await self.clear(chat)
-                    self.auto_note = "Autoplay stopped · No playable match. Try /play."
+                self.auto_note = "Music unavailable right now. Try /play again shortly."
         finally:
             if self.pending_auto is task:
                 self.pending_auto = None
@@ -490,6 +510,7 @@ class Player:
                 title, path = self.tracks.pop()
                 self.details.pop(path, None)
                 path.unlink(missing_ok=True)
+                self.radio_lang = radio_language(title)
                 self.pending_auto = asyncio.create_task(self.continue_radio(chat, title))
                 return
             return await self.clear(chat)
@@ -515,7 +536,8 @@ class Player:
         relay = await self.user.get_entity("AvikuMusicRelayBot")
         if not relay.bot or relay.id != 8671727457:
             return
-        async for row in flat_titles(query, 3):
+        attempted = set()
+        async for row in flat_titles(artist_first(query), 6):
             vid = row.get("id", "")
             title = row.get("title") or ""
             if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or not title:
@@ -525,11 +547,17 @@ class Player:
                 continue
             if (words(title) & {"remix", "cover", "slowed", "karaoke", "sped", "live"}) - words(query):
                 continue
-            if generation != self.generation:
+            if vid in attempted:
+                continue
+            if len(attempted) >= 2 or generation != self.generation:
                 return
+            attempted.add(vid)
             async with self.user.conversation(relay, timeout=12) as conv:
                 sent = await conv.send_message("/audio " + vid)
                 reply = await conv.get_reply(sent)
+                if reply.sender_id == relay.id and reply.raw_text.startswith("Unavailable "):
+                    print("Relay unavailable:", reply.raw_text.split()[1][:16])
+                    continue
                 if (reply.sender_id != relay.id or reply.raw_text != vid or not reply.audio
                         or reply.file.mime_type != "audio/mp4"
                         or not 0 < (reply.file.size or 0) <= 20_000_000
@@ -580,8 +608,8 @@ class Player:
         yt = asyncio.create_task(youtube(query))
         tasks = [yt]
         try:
-            # Give YouTube a short head start, then accept the first full track.
-            done, _ = await asyncio.wait(tasks, timeout=1.5)
+            # Give direct YouTube time to finish before trying another provider.
+            done, _ = await asyncio.wait(tasks, timeout=12 if self.user else 1.5)
             pending = set(tasks)
             while pending:
                 if generation != self.generation:
