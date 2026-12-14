@@ -76,8 +76,46 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             search.assert_awaited_once_with("Artist Song")
             e.raw_text = "!play Another song"
             await p.control(-5, "play", e)
+            search.assert_awaited_once_with("Artist Song")
+            self.assertIn("Another song", p.panel(-5)[0])
+            await p.advance(-5, natural=True)
+            await p.loading
+            search.assert_awaited_with("Another song")
+        self.assertEqual(p.play.await_count, 2)
+        self.assertEqual(p.tracks[0][0], "Second")
+
+    async def test_cancel_loading(self):
+        p = self.p
+        p.tracks = [("First", Mock())]
+        p.play = AsyncMock()
+        async def slow(*args):
+            await asyncio.Event().wait()
+        p.lookup = slow
+        for song in ("Second", "Third"):
+            await p.control(-5, "play", NS(raw_text="/play " + song))
+        await p.control(-5, "skip", None)
+        first = p.loading
+        await asyncio.sleep(0)
+        await p.control(-5, "skip", None)
+        second = p.loading
+        self.assertIn("Third", p.panel(-5)[0])
+        await p.control(-5, "end", None)
+        await asyncio.gather(first, second, return_exceptions=True)
+        self.assertTrue(first.cancelled() and second.cancelled())
+        self.assertFalse(p.tracks)
+        p.play.assert_not_awaited()
+
+    async def test_failed_request_moves_forward(self):
+        p = self.p
+        p.tracks = [("First", Mock())]
+        p.play = AsyncMock()
+        p.lookup = AsyncMock(side_effect=PlayerNotice("Unavailable"))
+        await p.control(-5, "play", NS(raw_text="/play missing"))
+        p.tracks.append(("Local", Mock()))
+        await p.advance(-5, natural=True)
+        await p.loading
+        self.assertEqual(p.tracks[0][0], "Local")
         p.play.assert_awaited_once_with(-5)
-        self.assertEqual([t[0] for t in p.tracks], ["First", "Second"])
 
     async def test_slow_youtube_does_not_block_match(self):
         import asyncio
@@ -158,9 +196,12 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             await p.control(-5, "play", e)
             await p.control(-5, "play", e)
             yt.assert_awaited_once_with("Artist Song")
-            self.assertEqual(sc.await_count, 2)
             p.play.assert_awaited_once_with(-5)
             self.assertEqual(len(p.tracks), 2)
+            await p.control(-5, "skip", None)
+            await p.loading
+            self.assertEqual(sc.await_count, 2)
+            yt.assert_awaited_once()
 
     def test_soundcloud_match(self):
         from voice_player import matches
@@ -241,3 +282,4 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         with patch("voice_player.youtube", AsyncMock(side_effect=asyncio.TimeoutError)), \
              patch("voice_player.soundcloud", AsyncMock(return_value=(b"ok", "SoundCloud · Second"))):
             self.assertEqual((await p.find_song("Second", None, 0))[0], b"ok")
+
