@@ -27,6 +27,66 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                                answer=AsyncMock(), get_sender=AsyncMock(
                                    return_value=SimpleNamespace(first_name="Test", id=4)))
 
+    async def test_aviku_profile(self):
+        e = self.event()
+        e.message.message = "/profile"
+        e.get_sender.return_value.first_name = "<Kai> & Co"
+        await bot.cmd_profile(e)
+        text = e.reply.call_args.args[0]
+        self.assertIn("&lt;Kai&gt; &amp; Co", text)
+        self.assertIn("Unranked", text)
+        self.assertIn("0 / 50", text)
+        self.assertIn(b"pf:4:4:edit", [b.data for row in e.reply.call_args.kwargs["buttons"] for b in row])
+        e.data = b"pf:4:4:bonds"
+        await bot.profile_button(e)
+        self.assertIn("No bonds", e.edit.call_args.args[0])
+        e.data = b"pf:4:4:today"
+        await bot.profile_button(e)
+        self.assertIn("No active pick", e.edit.call_args.args[0])
+        e.data = b"pf:4:4:close"
+        e.delete = AsyncMock()
+        e.sender_id = 8
+        await bot.profile_button(e)
+        e.delete.assert_not_called()
+        e.sender_id = 4
+        await bot.profile_button(e)
+        e.delete.assert_awaited_once()
+
+    def test_profile_daily_rollover(self):
+        bot.cur.execute("INSERT INTO streaks(chat_id,user_id,current,longest,today_count,last_counted,last_streak_day,name) "
+                        "VALUES(-100,4,7,10,68,?,?, 'Test')", (bot._yesterday_str(), bot._yesterday_str()))
+        text, _ = bot.profile_panel(-100, 4, "Test", 4)
+        self.assertIn("0 / 50", text)
+        self.assertIn("7d", text)
+        self.assertIn("#1", text)
+        bot.cur.execute("UPDATE streaks SET last_counted=?,last_streak_day='2000-01-01'", (bot._today_str(),))
+        text, _ = bot.profile_panel(-100, 4, "Test", 4)
+        self.assertIn("100%", text)
+        self.assertIn("Unranked", text)
+
+    async def test_profile_invalid_target_and_privacy(self):
+        e = self.event()
+        e.message.message = "/profile not-a-user"
+        await bot.cmd_profile(e)
+        self.assertIn("find that member", e.reply.call_args.args[0])
+        text, keys = bot.profile_panel(4, 7, "Other", 4)
+        self.assertNotIn("across groups", text)
+        self.assertFalse(any(b.data.endswith(b":edit") for row in keys for b in row))
+        self.assertIn("across groups", bot.profile_panel(4, 4, "Test", 4)[0])
+
+    async def test_profile_photo_fallback(self):
+        e = self.event()
+        with patch.object(bot, "get_profile", return_value={"photo_ref":"msg:-100:1","custom_name":"Sam"}), \
+             patch.object(bot, "client", AsyncMock()) as client:
+            client.get_messages.side_effect = OSError()
+            await bot.send_profile(e, 7, "Sam")
+            e.reply.assert_awaited_once()
+            client.get_messages.side_effect = None
+            client.get_messages.return_value = SimpleNamespace(media="photo")
+            await bot.send_profile(e, 7, "Sam")
+            self.assertIn("Sam", client.send_file.call_args.kwargs["caption"])
+            self.assertTrue(client.send_file.call_args.kwargs["buttons"])
+
     async def test_upgrade_and_filter_lifecycle(self):
         bot.conn.executescript("""
             DROP TABLE filters;
@@ -216,3 +276,4 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
