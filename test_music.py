@@ -10,6 +10,47 @@ from telethon import events
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_music_access(self):
+        import sqlite3
+        import re
+        from unittest.mock import patch
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        handlers = {}
+        bot = Mock()
+        bot.on = lambda pattern: lambda fn: handlers.setdefault(fn.__name__, fn)
+        def setup():
+            handlers.clear()
+            return register(bot, lambda pattern: pattern, AsyncMock(return_value=False),
+                            1, "test", db, {42})
+        def event(action, uid=7, chat=-101):
+            return NS(is_group=True, chat_id=chat, sender_id=uid, raw_text="/"+action,
+                      pattern_match=re.match("(.+)", action), reply=AsyncMock(return_value=NS(id=1)))
+        setup()
+        denied = event("auth")
+        await handlers["authorize"](denied)
+        self.assertIn("owner", denied.reply.await_args.args[0])
+        await handlers["authorize"](event("auth", 42))
+        async def connect(root, api_id, api_hash, players):
+            root.calls = root.user = AsyncMock()
+        with patch.object(Player, "connect", connect), patch.object(Player, "control", autospec=True) as control:
+            await setup()()
+            run = handlers["music_command"]
+            await run(event("play"))
+            control.assert_awaited_once()
+            first = control.await_args.args[0]
+            self.assertEqual(first.chat, "-101")
+            await run(event("skip"))
+            await run(event("play", chat=-102))
+            self.assertEqual(control.await_count, 1)
+            await handlers["authorize"](event("auth", 42, -102))
+            await run(event("play", chat=-102))
+            self.assertIsNot(first.tracks, control.await_args.args[0].tracks)
+            await handlers["authorize"](event("deauth", 42))
+            await run(event("play"))
+            self.assertEqual(control.await_count, 2)
+            first.calls.leave_call.assert_awaited_once_with(-101)
+
     async def asyncSetUp(self):
         self.p = Player()
         self.p.chat = "-5"

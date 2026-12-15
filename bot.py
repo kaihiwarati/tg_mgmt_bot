@@ -1213,6 +1213,7 @@ HELP_PAGES = {
     ]),
     11: ("🎮 Games", [
         "/music — Voice chat player",
+        "/auth /deauth — Enable or disable group music (owner)",
         "/play — Song title or reply to audio",
         "/queue /pause /resume /skip /end",
         "/loop /shuffle — Repeat or mix",
@@ -4319,7 +4320,7 @@ async def send_startup_message():
 # ═══════════════════════════════════════════════════════════
 
 from voice_player import register as register_music
-start_music = register_music(client, command, is_admin, API_ID, API_HASH)
+start_music = register_music(client, command, is_admin, API_ID, API_HASH, conn, SUPERADMINS)
 
 
 async def main():

@@ -20,7 +20,7 @@ from telethon.sessions import StringSession
 TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
 GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /autoplay · /end\n"
-         "Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
+         "Members can /play. Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
 
 class PlayerNotice(Exception):
@@ -270,9 +270,9 @@ async def waveform(path):
 
 
 class Player:
-    def __init__(self):
+    def __init__(self, chat=None):
         self.calls = self.user = None
-        self.chat = os.getenv("MUSIC_CHAT_ID", "-1005981817502").strip()
+        self.chat = str(chat) if chat is not None else os.getenv("MUSIC_CHAT_ID", "-1005981817502").strip()
         self.lock = asyncio.Lock()
         self.tracks = []
         self.paused = False
@@ -314,7 +314,7 @@ class Player:
                 tmp.unlink(missing_ok=True)
                 audio.unlink(missing_ok=True)
 
-    async def connect(self, api_id, api_hash):
+    async def connect(self, api_id, api_hash, players):
         key = os.environ.get("MUSIC_SESSION", "").strip()
         if not key or not self.chat.startswith("-") or not self.chat[1:].isdigit():
             return
@@ -326,20 +326,20 @@ class Player:
             if not me or me.bot:
                 raise PlayerNotice("User account required")
             # String sessions do not persist access hashes between deployments.
-            if not any(d.id == int(self.chat) for d in await self.user.get_dialogs()):
-                raise PlayerNotice("Join the selected group first")
+            await self.user.get_dialogs()
             calls = PyTgCalls(self.user)
             @calls.on_update(filters.stream_end())
             async def ended(_, update):
-                if str(update.chat_id) != self.chat or not self.tracks:
+                target = players.get(update.chat_id)
+                if not target or not target.tracks:
                     return
-                first = self.tracks[0]
-                async with self.lock:
-                    if self.tracks and self.tracks[0] is first and not self.loading:
+                first = target.tracks[0]
+                async with target.lock:
+                    if target.tracks and target.tracks[0] is first and not target.loading:
                         try:
-                            await self.advance(update.chat_id, natural=True)
+                            await target.advance(update.chat_id, natural=True)
                         except Exception:
-                            await self.clear(update.chat_id)
+                            await target.clear(update.chat_id)
             await calls.start()
             self.calls = calls
             print("Voice player ready")
@@ -856,8 +856,47 @@ async def animate_search(message, query):
             return
 
 
-def register(bot, command, is_admin, api_id, api_hash):
+def register(bot, command, is_admin, api_id, api_hash, db, owners):
     player = Player()
+    home = int(player.chat)
+    players = {home: player}
+    primary = player
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS music_access(chat INTEGER PRIMARY KEY, enabled INTEGER)")
+        db.execute("INSERT OR IGNORE INTO music_access VALUES (?, 1)", (home,))
+
+    def enabled(chat):
+        return bool(db.execute("SELECT 1 FROM music_access WHERE chat=? AND enabled=1", (chat,)).fetchone())
+
+    @bot.on(command(pattern=r"^/(auth|deauth)(?:@\w+)?\s*$"))
+    async def authorize(event):
+        chat = event.chat_id
+        if not event.is_group:
+            return await event.reply("Use this command in the group you want to manage.")
+        owner = event.sender_id in owners
+        if not owners and event.sender_id and event.sender_id > 0:
+            try:
+                owner = (await bot.get_permissions(home, event.sender_id)).is_creator
+            except Exception:
+                owner = False
+        if not owner:
+            return await event.reply("Only Aviku’s owner can change music access.")
+        allow = event.pattern_match.group(1).lower() == "auth"
+        with db:
+            db.execute("INSERT OR REPLACE INTO music_access VALUES (?, ?)", (chat, int(allow)))
+        if not allow:
+            target = players.get(chat)
+            if target:
+                async with target.lock:
+                    target.generation += 1
+                    target.cancel_auto()
+                    if target.refresh:
+                        target.refresh.cancel()
+                    if target.calls:
+                        await target.clear(chat)
+            return await event.reply("🖤 Music disabled in this group.")
+        await event.reply("🩷 Music enabled here. Everyone can use /play.\n"
+                          "Make sure Miku is a member and a voice chat is open.")
 
     @bot.on(command(pattern=r"^/(saveaudio|forgetaudio)(?:@\w+)?(?:\s+(.+))?$"))
     async def library_command(event):
@@ -895,12 +934,25 @@ def register(bot, command, is_admin, api_id, api_hash):
                 return await notice("Only admins can close this panel.")
             await event.answer("Panel closed")
             return await event.delete()
+        if not chat or chat >= 0 or not enabled(chat):
+            return await notice("Music is disabled here. Aviku’s owner can use /auth in the group.")
+        if chat not in players:
+            players[chat] = Player(chat)
+        player = players[chat]
+        player.calls, player.user = primary.calls, primary.user
         if action not in ("music", "queue", "panel"):
             if str(chat) != player.chat or not player.calls:
                 return await notice("Voice player offline here. See /music.")
-            if not await is_admin(chat, event.sender_id):
+            if action != "play" and not await is_admin(chat, event.sender_id):
                 return await notice("Only group admins can control the voice player.")
             if action == "play" and not player.tracks and not player.searching:
+                try:
+                    await player.user.get_input_entity(chat)
+                except ValueError:
+                    if not any(d.id == chat for d in await player.user.get_dialogs()):
+                        return await notice("Add Miku to this group and start a voice chat, then retry /play.")
+                if not enabled(chat):
+                    return await notice("Music disabled in this group.")
                 parts = event.raw_text.split(maxsplit=1)
                 if len(parts) == 2:
                     query = " ".join(parts[1].split())[:150]
@@ -910,6 +962,8 @@ def register(bot, command, is_admin, api_id, api_hash):
                     animation = asyncio.create_task(animate_search(loading_card, query))
             try:
                 try:
+                    if not enabled(chat):
+                        return await notice("Music disabled in this group.")
                     await player.control(chat, action, event)
                 finally:
                     if animation:
@@ -959,5 +1013,5 @@ def register(bot, command, is_admin, api_id, api_hash):
         await handle(event, action, True)
 
     async def start():
-        await player.connect(api_id, api_hash)
+        await player.connect(api_id, api_hash, players)
     return start
