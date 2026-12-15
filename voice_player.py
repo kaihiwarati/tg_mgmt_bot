@@ -1,5 +1,6 @@
 """Voice playback for one explicitly selected Telegram group."""
 import asyncio
+import io
 from dataclasses import dataclass
 import os
 import re
@@ -73,6 +74,13 @@ async def run_search(*args, timeout=45):
             await proc.wait()
 
 
+class AudioData(bytes):
+    def __new__(cls, data, video_id):
+        blob = super().__new__(cls, data)
+        blob.video_id = video_id
+        return blob
+
+
 async def download(source, selector, minimum, timeout):
     with tempfile.TemporaryDirectory(prefix="aviku-search-") as tmp:
         output = Path(tmp) / "track"
@@ -80,11 +88,15 @@ async def download(source, selector, minimum, timeout):
             "--max-downloads", "1", "--max-filesize", "20000000",
             "--match-filter", f"duration > {minimum} & duration <= 900 & !is_live",
             "-f", selector, "--abort-on-unavailable-fragments", "--fragment-retries", "1",
-            "--no-simulate", "--print", "after_move:%(title)s", "--fixup", "never",
+            "--no-simulate", "--print", "after_move:%(id)s\t%(title)s", "--fixup", "never",
             "-o", str(output), "--", source, timeout=timeout)
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
             return None, youtube_error(errors) if source.startswith("ytsearch") else "Unavailable"
-        return await asyncio.to_thread(output.read_bytes), result.decode("utf8", "replace").strip()
+        data = await asyncio.to_thread(output.read_bytes)
+        video_id, sep, title = result.decode("utf8", "replace").strip().partition("\t")
+        if sep and source.startswith("ytsearch") and re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
+            data = AudioData(data, video_id)
+        return data, title if sep else video_id
 
 
 class SignInRequired(PlayerNotice):
@@ -226,6 +238,37 @@ def duration(path):
         return 0
 
 
+def clip_pcm(source, target, seconds):
+    with source.open("rb") as src, target.open("xb") as dst:
+        src.seek(seconds * 96000)
+        shutil.copyfileobj(src, dst, 512 * 1024)
+
+
+def photo_file(cover):
+    if isinstance(cover, bytes):
+        image = io.BytesIO(cover)
+        image.name = "aviku.jpg"
+        return image
+    return cover
+
+
+async def waveform(path):
+    # A local cover for uploads and tracks without a YouTube thumbnail.
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-threads", "1", "-f", "s16le", "-ar", "48000",
+        "-ac", "1", "-t", "24", "-i", str(path), "-filter_complex",
+        "showwavespic=s=640x228:colors=0xff66ac:scale=sqrt,format=rgb24,pad=640:360:0:66:black",
+        "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        image, _ = await asyncio.wait_for(proc.communicate(), 5)
+        return image if proc.returncode == 0 and image else None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
 class Player:
     def __init__(self):
         self.calls = self.user = None
@@ -239,6 +282,9 @@ class Player:
         self.loop = False
         self.started = self.paused_at = 0
         self.details = {}
+        self.covers = {}
+        self.slice_path = None
+        self.skip_note = ""
         self.refresh = None
         self.retry_youtube = 0
         self.radio_lang = "English"
@@ -309,8 +355,11 @@ class Player:
         close = [Button.inline("Close", b"vc:close")]
         if str(chat) != self.chat or not self.calls or not self.tracks:
             status = "Player offline in this chat." if str(chat) != self.chat or not self.calls else "Ready · Queue empty"
+            if str(chat) != self.chat or not self.calls:
+                return TITLE + "\n\n" + status, [close]
             if self.pending_auto:
                 status = "Autoplay · Finding a popular " + self.radio_lang + " song…"
+                return TITLE + "\n\n" + self.skip_note + "\n🩷 " + status, [[Button.inline("Stop", b"vc:end")], close]
             elif self.auto_note:
                 status = self.auto_note
             return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], self.auto_row(), close]
@@ -319,7 +368,7 @@ class Player:
         count = len(self.tracks) - 1
         if queue:
             lines = ["🎶  " + lettering("Play Queue"), "", ("⌛ " if self.loading else "▶  ") + name]
-            lines.extend(f"{i}. {title}" for i, (title, _) in enumerate(self.tracks[1:], 1))
+            lines.extend(f"{i}. {title[:48]}" for i, (title, _) in enumerate(self.tracks[1:], 1))
             if not count:
                 lines.append("Autoplay will look for another song." if self.autoplay else "Use /play to add a song.")
             return "\n".join(lines), [[Button.inline("Now Playing", b"vc:panel")], close]
@@ -331,26 +380,48 @@ class Player:
         elapsed = min(total, elapsed) if total else elapsed
         filled = min(10, int(10 * elapsed / total)) if total else 0
         bar = "■" * filled + "🩷" + "□" * (10 - filled)
-        status = "Paused" if self.paused else "Playing"
         loop = "on" if self.loop else "off"
-        text = (f"🖤  {lettering('Now Playing')}  🩷\n\n🎶 Stream Details\n"
-                f"• Track: {name}\n• Progress: {clock(elapsed)} {bar} {clock(total) if total else '—'}\n"
-                f"• Status: {status} · Loop: {loop} · Queue: {count}\n"
-                f"• Source: {source}\n• Requested by: {requester}")
+        progress = f"{clock(elapsed)} {bar} {clock(total) if total else '—'}"
+        text = (f"🖤  {lettering('Now Playing' if not self.paused else 'Paused')}  🩷\n\n"
+                f"🎶 {name}\n{source}  ·  {clock(total) if total else '—'}\n"
+                f"Requested by: {requester}")
+        if self.skip_note:
+            text += "\n" + self.skip_note
         if count:
             text += "\n🩷 Up next · " + self.tracks[1][0][:100]
         toggle = ("Resume", b"vc:resume") if self.paused else ("Pause", b"vc:pause")
-        return text, [[Button.inline(*toggle), Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end")],
-                      [Button.inline("Loop: " + loop, b"vc:loop"), Button.inline("Shuffle", b"vc:shuffle"),
-                       Button.inline(f"Queue ({count})", b"vc:queue")], self.auto_row(), close]
+        from telethon import Button as Native
+        return text, [[Native.inline(progress, b"vc:panel")],
+                      [Native.inline("−20s", b"vc:back"), Button.inline(*toggle), Native.inline("+20s", b"vc:forward")],
+                      [Button.inline("Loop " + loop, b"vc:loop"), Button.inline("Skip", b"vc:skip"), Button.inline("Stop", b"vc:end")],
+                      self.auto_row(),
+                      [Button.inline(f"Queue ({count})", b"vc:queue"), Button.inline("Shuffle", b"vc:shuffle"), close[0]]]
+
+    def cover(self, chat):
+        if str(chat) == self.chat and self.tracks:
+            return self.covers.get(self.tracks[0][1])
+
+    async def edit_panel(self, bot, chat, mid, queue=False, artwork=False):
+        text, keys = self.panel(chat, queue)
+        args = dict(buttons=keys, parse_mode=None)
+        cover = self.cover(chat)
+        if artwork and cover and not queue:
+            try:
+                await bot.edit_message(chat, mid, text, file=photo_file(cover), **args)
+                return
+            except Exception as exc:
+                print("Music cover:", type(exc).__name__)
+        await bot.edit_message(chat, mid, text, **args)
 
     async def update_panel(self, bot, chat, mid):
         from telethon.errors import MessageNotModifiedError
+        cover = self.cover(chat)
         while True:
-            await asyncio.sleep(12)
-            text, keys = self.panel(chat)
+            await asyncio.sleep(3 if self.pending_auto or self.loading else 9)
+            next_cover = self.cover(chat)
             try:
-                await bot.edit_message(chat, mid, text, buttons=keys, parse_mode=None)
+                await self.edit_panel(bot, chat, mid, artwork=cover != next_cover)
+                cover = next_cover
             except MessageNotModifiedError:
                 pass
             except Exception:
@@ -394,16 +465,53 @@ class Player:
                 path.unlink(missing_ok=True)
         if proc.returncode or not path.stat().st_size:
             raise PlayerNotice("Could not decode that track. Try MP3 or a voice note.")
-        title = " ".join(title.split())[:65]
+        if not archive and getattr(data, "video_id", None):
+            self.covers[path] = f"https://i.ytimg.com/vi/{data.video_id}/hqdefault.jpg"
+        elif not archive:
+            try:
+                self.covers[path] = await waveform(path)
+            except (OSError, asyncio.TimeoutError):
+                pass
+        title = " ".join(title.split())[:100]
         return title, path
 
-    async def play(self, chat):
+    async def start_pcm(self, chat, path):
         from ntgcalls import MediaSource
         from pytgcalls.types import GroupCallConfig
         from pytgcalls.types.raw import AudioParameters, AudioStream, Stream
         stream = Stream(microphone=AudioStream(
-            MediaSource.FILE, str(self.tracks[0][1]), AudioParameters(48000, 1)))
+            MediaSource.FILE, str(path), AudioParameters(48000, 1)))
         await self.calls.play(chat, stream, config=GroupCallConfig(auto_start=False))
+        if self.slice_path:
+            self.slice_path.unlink(missing_ok=True)
+            self.slice_path = None
+
+    async def seek(self, chat, delta):
+        _, path = self.tracks[0]
+        total = duration(path)
+        if total < 2:
+            raise PlayerNotice("Seeking is unavailable for this track.")
+        now = self.paused_at if self.paused else time.monotonic()
+        target = max(0, min(total - 1, int(now - self.started) + delta))
+        part = path.with_name(os.urandom(12).hex() + ".pcm")
+        try:
+            if target:
+                await asyncio.to_thread(clip_pcm, path, part, target)
+            await self.start_pcm(chat, part if target else path)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+        self.slice_path = part if target else None
+        self.tracks[0] = (self.tracks[0][0], path)
+        self.started = time.monotonic() - target
+        if self.paused:
+            self.paused = False
+            await self.calls.pause(chat)
+            self.paused_at = self.started + target
+            self.paused = True
+
+    async def play(self, chat):
+        await self.start_pcm(chat, self.tracks[0][1])
         self.paused = False
         self.started = time.monotonic()
         self.history = (self.history + [self.tracks[0][0]])[-20:]
@@ -418,6 +526,9 @@ class Player:
         self.tracks.clear()
         self.loop = False
         self.details.clear()
+        self.covers.clear()
+        self.slice_path = None
+        self.skip_note = ""
         self.paused = False
         if self.folder:
             self.folder.cleanup()
@@ -462,7 +573,7 @@ class Player:
             async with self.lock:
                 if task is self.pending_auto:
                     await self.clear(chat)
-                self.auto_note = "Music unavailable right now. Try /play again shortly."
+                    self.auto_note = "Music unavailable right now. Try /play again shortly."
         finally:
             if self.pending_auto is task:
                 self.pending_auto = None
@@ -501,14 +612,17 @@ class Player:
                 if not self.tracks:
                     self.auto_note = "Couldn't play the queued track. Try /play again."
 
-    async def advance(self, chat, natural=False):
+    async def advance(self, chat, natural=False, skipped=False):
         self.cancel_loading()
+        if not skipped:
+            self.skip_note = ""
         if natural and self.loop:
             return await self.play(chat)
         if len(self.tracks) == 1:
-            if natural and self.autoplay and not self.searching:
+            if (natural or skipped) and self.autoplay and not self.searching and not isinstance(self.tracks[0][1], Request):
                 title, path = self.tracks.pop()
                 self.details.pop(path, None)
+                self.covers.pop(path, None)
                 path.unlink(missing_ok=True)
                 self.radio_lang = radio_language(title)
                 self.pending_auto = asyncio.create_task(self.continue_radio(chat, title))
@@ -517,6 +631,7 @@ class Player:
         _, old = self.tracks.pop(0)
         if not isinstance(old, Request):
             self.details.pop(old, None)
+            self.covers.pop(old, None)
             old.unlink(missing_ok=True)
         query, item = self.tracks[0]
         if isinstance(item, Request):
@@ -565,7 +680,7 @@ class Player:
                     return
                 data = await reply.download_media(bytes)
                 if data and len(data) == reply.file.size and data[4:8] == b"ftyp":
-                    return data, "YouTube Relay · " + title[:150]
+                    return AudioData(data, vid), "YouTube Relay · " + title[:150]
                 return
 
     async def find_song(self, query, event, generation):
@@ -671,7 +786,7 @@ class Player:
                 generation = self.generation
                 self.searching = True
                 try:
-                    found = await self.lookup(query, event, generation)
+                    found = await self.lookup(query, None, generation)
                 finally:
                     self.searching = False
         async with self.lock:
@@ -699,12 +814,17 @@ class Player:
                 await self.clear(chat)
             elif action == "skip":
                 try:
-                    await self.advance(chat)
+                    sender = await event.get_sender() if hasattr(event, "get_sender") else None
+                    who = " ".join((getattr(sender, "first_name", None) or "Admin").split())[:30]
+                    self.skip_note = "⏭ Skipped by " + who
+                    await self.advance(chat, skipped=True)
                 except Exception:
                     await self.clear(chat)
                     raise
-            elif self.loading and action in ("pause", "resume"):
+            elif self.loading and action in ("pause", "resume", "back", "forward"):
                 raise PlayerNotice("Please wait for the track to start.")
+            elif action in ("back", "forward"):
+                await self.seek(chat, -20 if action == "back" else 20)
             elif action == "loop":
                 self.loop = not self.loop
             elif action == "shuffle":
@@ -723,6 +843,17 @@ class Player:
                 await self.calls.resume(chat)
                 self.started += time.monotonic() - self.paused_at
                 self.paused = False
+
+
+async def animate_search(message, query):
+    frames = ("▂ ▅ █ ▅ ▂", "▅ █ ▃ ▂ ▅", "█ ▃ ▂ ▅ █", "▃ ▂ ▅ █ ▃")
+    for i in range(15):
+        await asyncio.sleep(2.5)
+        try:
+            await message.edit(f"🖤  {lettering('Finding your song')}\n\n{query}\n🩷  {frames[i % 4]}",
+                               parse_mode=None)
+        except Exception:
+            return
 
 
 def register(bot, command, is_admin, api_id, api_hash):
@@ -752,9 +883,12 @@ def register(bot, command, is_admin, api_id, api_hash):
 
     async def handle(event, action, button=False):
         chat = event.chat_id
+        loading_card = animation = None
         async def notice(text):
             if button:
                 return await event.answer(text, alert=True)
+            if loading_card:
+                return await loading_card.edit(text, parse_mode=None)
             return await event.reply(text, parse_mode=None)
         if action == "close":
             if chat < 0 and not await is_admin(chat, event.sender_id):
@@ -766,27 +900,49 @@ def register(bot, command, is_admin, api_id, api_hash):
                 return await notice("Voice player offline here. See /music.")
             if not await is_admin(chat, event.sender_id):
                 return await notice("Only group admins can control the voice player.")
+            if action == "play" and not player.tracks and not player.searching:
+                parts = event.raw_text.split(maxsplit=1)
+                if len(parts) == 2:
+                    query = " ".join(parts[1].split())[:150]
+                    loading_card = await event.reply(
+                        f"🖤  {lettering('Finding your song')}\n\n{query}\n🩷  ▃ ▂ ▅ █ ▃",
+                        parse_mode=None, link_preview=False)
+                    animation = asyncio.create_task(animate_search(loading_card, query))
             try:
-                await player.control(chat, action, event)
+                try:
+                    await player.control(chat, action, event)
+                finally:
+                    if animation:
+                        animation.cancel()
+                        await asyncio.gather(animation, return_exceptions=True)
             except PlayerNotice as exc:
                 return await notice(str(exc))
             except Exception as exc:
                 print("Voice playback:", type(exc).__name__)
                 return await notice("Playback failed. Check the voice chat and the player's speaking permissions.")
         text, buttons = player.panel(chat, queue=action == "queue")
-        if button:
-            await event.answer()
+        if str(chat) == player.chat and player.refresh and (action != "queue" or button):
+            player.refresh.cancel()
+        if button or loading_card:
+            if button:
+                await event.answer("Skipped" if action == "skip" else None)
             from telethon.errors import MessageNotModifiedError
+            mid = event.message_id if button else loading_card.id
             try:
-                await event.edit(text, buttons=buttons, parse_mode=None)
+                await player.edit_panel(bot, chat, mid, queue=action == "queue",
+                                        artwork=bool(loading_card) or action == "skip")
             except MessageNotModifiedError:
                 pass
-            mid = event.message_id
         else:
-            mid = (await event.reply(text, buttons=buttons, parse_mode=None)).id
+            cover = player.cover(chat) if action != "queue" else None
+            try:
+                card = await event.reply(text, buttons=buttons, parse_mode=None, file=photo_file(cover))
+            except Exception:
+                if not cover:
+                    raise
+                card = await event.reply(text, buttons=buttons, parse_mode=None)
+            mid = card.id
         if str(chat) == player.chat and (action != "queue" or button):
-            if player.refresh:
-                player.refresh.cancel()
             if action != "queue" and (player.tracks or player.pending_auto):
                 player.refresh = asyncio.create_task(player.update_panel(bot, chat, mid))
 
@@ -794,7 +950,7 @@ def register(bot, command, is_admin, api_id, api_hash):
     async def music_command(event):
         await handle(event, event.pattern_match.group(1).lower())
 
-    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music|loop|autoplay|shuffle|panel|close)$")))
+    @bot.on(events.CallbackQuery(data=re.compile(br"^vc:(pause|resume|skip|end|queue|music|loop|autoplay|shuffle|panel|close|back|forward)$")))
     async def music_button(event):
         action = event.data.decode().split(":")[1]
         if action == "music":
@@ -805,4 +961,3 @@ def register(bot, command, is_admin, api_id, api_hash):
     async def start():
         await player.connect(api_id, api_hash)
     return start
-

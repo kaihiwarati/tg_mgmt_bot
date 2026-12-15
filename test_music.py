@@ -15,6 +15,37 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.p.chat = "-5"
         self.p.calls = AsyncMock()
 
+    async def test_seek_uses_original_and_preserves_pause(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "song.pcm"
+            original.write_bytes(b"".join(bytes([i])*96000 for i in range(42)))
+            p = self.p
+            p.tracks = [("Track", original)]
+            p.paused, p.paused_at, p.started = True, 103, 100
+            p.start_pcm = AsyncMock()
+            await p.control(-5, "forward", None)
+            self.assertEqual(p.slice_path.read_bytes()[0], 23)
+            self.assertTrue(p.paused)
+            await p.control(-5, "forward", None)
+            self.assertEqual(p.slice_path.read_bytes()[0], 41)
+            await p.control(-5, "back", None)
+            self.assertEqual(p.slice_path.read_bytes()[0], 21)
+            self.assertEqual(original.stat().st_size, 42*96000)
+            self.assertFalse(p.history)
+
+    async def test_skip_starts_radio(self):
+        p = self.p
+        p.tracks = [("Baby", Mock())]
+        p.lookup = AsyncMock(return_value=(b"song", "Perfect"))
+        p.encode = AsyncMock(return_value=("Perfect", Mock()))
+        p.play = AsyncMock()
+        await p.control(-5, "skip", NS(get_sender=AsyncMock(return_value=NS(first_name="Kai"))))
+        await p.pending_auto
+        self.assertIn("Skipped by Kai", p.panel(-5)[0])
+        self.assertEqual(p.tracks[0][0], "Perfect")
+
     async def test_transport(self):
         p = self.p
         p.tracks = [("one", Mock()), ("two", Mock())]
@@ -52,6 +83,8 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         await self.p.control(-5, "play", event)
         path = self.p.tracks[0][1]
         self.assertEqual(path.stat().st_size, 96000)
+        self.assertTrue(self.p.cover(-5).startswith(b"\xff\xd8"))
+        self.assertIsNone(self.p.cover(-6))
         from ntgcalls import MediaSource
         stream = self.p.calls.play.call_args.args[1].microphone
         self.assertEqual(stream.media_source, MediaSource.FILE)
@@ -321,4 +354,3 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         with patch("voice_player.youtube", AsyncMock(side_effect=asyncio.TimeoutError)), \
              patch("voice_player.soundcloud", AsyncMock(return_value=(b"ok", "SoundCloud · Second"))):
             self.assertEqual((await p.find_song("Second", None, 0))[0], b"ok")
-
