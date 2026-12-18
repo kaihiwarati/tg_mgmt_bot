@@ -10,6 +10,14 @@ from telethon import events
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    def test_player_source_label(self):
+        self.p.tracks = [("Baby", "song")]
+        for source, label in [("YouTube (Zefron)", "YouTube"), ("SoundCloud", "SoundCloud")]:
+            self.p.details["song"] = (193, source, "Kai")
+            caption = self.p.panel(-5)[0]
+            self.assertIn(label + "  ·  3:13", caption)
+            self.assertNotIn("Zefron", caption)
+
     async def test_zefron_audio_and_limits(self):
         from voice_player import zefron_download
         session = Mock()
