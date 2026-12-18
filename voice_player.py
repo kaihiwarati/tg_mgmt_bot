@@ -1,5 +1,7 @@
-"""Voice playback for one explicitly selected Telegram group."""
+"""Voice playback for authorized Telegram groups."""
 import asyncio
+import csv
+from urllib.parse import parse_qs, urlsplit
 import io
 from dataclasses import dataclass
 import os
@@ -18,9 +20,12 @@ from aviku_ui import Button, lettering
 from telethon.sessions import StringSession
 
 TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
-GUIDE = ("Start a group voice chat. Try /play song name for YouTube, or reply to audio "
-         "with /play.\n\n/music · /queue · /pause · /resume · /skip · /autoplay · /end\n"
-         "Members can /play. Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
+GUIDE = ("Start a voice chat. Use /play with a song or YouTube playlist link.\n"
+         "Reply to audio or a Spotify CSV/JSON export with /play.\n"
+         "For multiple playlists, reply with /play spotify Playlist Name.\n\n"
+         "/music · /queue · /pause · /resume · /skip · /autoplay · /end\n"
+         "Members can /play. Admins control playback. 8 regular queue slots, "
+         "up to 100 with playlist import. 20 MB and 15 minutes per track.")
 
 
 class PlayerNotice(Exception):
@@ -46,6 +51,73 @@ def youtube_error(stderr):
 @dataclass(frozen=True)
 class Request:
     requester: str
+    video_id: str = ""
+    imported: bool = False
+
+
+def playlist_url(value):
+    if "://" not in value:
+        return None
+    try:
+        link = urlsplit(value)
+        ids = parse_qs(link.query, max_num_fields=40).get("list", [])
+    except ValueError:
+        raise PlayerNotice("Invalid playlist link.") from None
+    if link.hostname == "open.spotify.com":
+        raise PlayerNotice("Reply to your Spotify playlist CSV or JSON export with /play.")
+    if (link.scheme != "https" or link.netloc.lower() not in {
+            "youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be"}
+            or len(ids) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{10,100}", ids[0])):
+        raise PlayerNotice("Use an HTTPS YouTube playlist link with a list ID.")
+    return "https://www.youtube.com/playlist?list=" + ids[0]
+
+
+async def youtube_playlist(url):
+    raw, _ = await run_search("--yes-playlist", "--flat-playlist", "--playlist-end", "100",
+                              "--dump-json", "--", url, timeout=20)
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            vid = row.get("id")
+            title = " ".join(row.get("title", "").split())[:150]
+            if (title and title.strip("[]").lower() not in ("private video", "deleted video")
+                    and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
+                    and row.get("availability") not in ("private", "premium_only", "subscriber_only")
+                    and not row.get("is_live") and float(row.get("duration") or 0) <= 900):
+                yield title, vid
+        except (ValueError, AttributeError, TypeError):
+            continue
+
+
+def spotify_tracks(data, filename, selection=""):
+    try:
+        text = data.decode("utf-8-sig")
+        if filename.lower().endswith(".json"):
+            doc = json.loads(text)
+            lists = doc.get("playlists", [doc]) if isinstance(doc, dict) else doc
+            if selection:
+                lists = [p for p in lists if p.get("name", "").casefold() == selection.casefold()]
+            if len(lists) != 1:
+                raise PlayerNotice("Choose one playlist with /play spotify Playlist Name.")
+            rows = (item.get("track") or {} for item in lists[0]["items"])
+        else:
+            header = text.splitlines()[0]
+            rows = csv.DictReader(io.StringIO(text), delimiter=max(",;\t", key=header.count))
+        tracks = []
+        for row in rows:
+            fields = {re.sub("[^a-z]", "", k.lower()): v.strip() for k, v in row.items()
+                      if k and isinstance(v, str)}
+            title = fields.get("trackname") or fields.get("track") or fields.get("title") or fields.get("name")
+            artist = fields.get("artistnames") or fields.get("artistname") or fields.get("artists") or fields.get("artist")
+            if title and artist:
+                query = " ".join((artist.split(";")[0] + " - " + title).split())
+                if "://" not in query and "\0" not in query and len(query) <= 150:
+                    tracks.append((query, ""))
+            if len(tracks) == 100:
+                break
+        return tracks
+    except (ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError, csv.Error):
+        raise PlayerNotice("Use Spotify playlist JSON or UTF-8 CSV with track and artist columns.") from None
 
 
 def valid_query(query):
@@ -103,9 +175,14 @@ class SignInRequired(PlayerNotice):
     pass
 
 
-async def youtube(query):
+async def youtube(query, video_id=""):
+    source = "ytsearch3:" + valid_query(query)
+    if video_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            raise PlayerNotice("Invalid YouTube video ID.")
+        source = "https://www.youtube.com/watch?v=" + video_id
     try:
-        data, title = await download("ytsearch3:" + valid_query(query),
+        data, title = await download(source,
             "bestaudio[protocol=https][ext=webm][filesize<=?20000000]/bestaudio[protocol=https][ext=m4a][filesize<=?20000000]/bestaudio[protocol=https][filesize<=?20000000]", 0, 18)
     except asyncio.TimeoutError:
         raise PlayerNotice("YouTube timed out.")
@@ -353,7 +430,9 @@ class Player:
         count = len(self.tracks) - 1
         if queue:
             lines = ["🎶  " + lettering("Play Queue"), "", ("⌛ " if self.loading else "▶  ") + name]
-            lines.extend(f"{i}. {title[:48]}" for i, (title, _) in enumerate(self.tracks[1:], 1))
+            lines.extend(f"{i}. {title[:35]}" for i, (title, _) in enumerate(self.tracks[1:9], 1))
+            if count > 8:
+                lines.append(f"… and {count - 8} more")
             if not count:
                 lines.append("Autoplay will look for another song." if self.autoplay else "Use /play to add a song.")
             return "\n".join(lines), [[Button.inline("Now Playing", b"vc:panel")], close]
@@ -572,7 +651,10 @@ class Player:
         task = asyncio.current_task()
         try:
             async with asyncio.timeout(60):
-                data, title = await self.lookup(query, None, self.generation)
+                if request.imported:
+                    data, title = await self.find_song(query, None, self.generation, request.video_id)
+                else:
+                    data, title = await self.lookup(query, None, self.generation)
             async with self.lock:
                 if self.loading is not task:
                     return
@@ -582,7 +664,13 @@ class Player:
                     source, name = name.split(" · ", 1)
                 self.details[path] = (duration(path), source, request.requester)
                 self.tracks[0] = (name, path)
-                await self.play(chat)
+                try:
+                    await self.play(chat)
+                except Exception:
+                    self.loading = None
+                    await self.clear(chat)
+                    self.auto_note = "Playback failed. Check the voice chat and Miku’s permissions."
+                    return
                 self.loading = None
         except Exception as exc:
             print("Queued track:", type(exc).__name__)
@@ -631,12 +719,12 @@ class Player:
             return await asyncio.to_thread(saved.read_bytes), "Saved · " + query.title()
         return await self.find_song(query, event, generation)
 
-    async def relay_audio(self, query, generation):
+    async def relay_audio(self, query, generation, video_id=""):
         # The private Telegram Serverless handler accepts only /audio VIDEO_ID.
         relay = await self.user.get_entity("AvikuMusicRelayBot")
         if not relay.bot or relay.id != 8671727457:
             return
-        async for vid, title in self.candidates(query, generation):
+        async for vid, title in self.candidates(query, generation, video_id):
             async with self.user.conversation(relay, timeout=12) as conv:
                 sent = await conv.send_message("/audio " + vid)
                 reply = await conv.get_reply(sent)
@@ -653,7 +741,11 @@ class Player:
                     return AudioData(data, vid), "YouTube Relay · " + title[:150]
                 return
 
-    async def candidates(self, query, generation):
+    async def candidates(self, query, generation, video_id=""):
+        if video_id:
+            if generation == self.generation:
+                yield video_id, query
+            return
         attempted = set()
         async for row in flat_titles(artist_first(query), 6):
             vid = row.get("id", "")
@@ -672,14 +764,14 @@ class Player:
             attempted.add(vid)
             yield vid, title
 
-    async def find_song(self, query, event, generation):
+    async def find_song(self, query, event, generation, video_id=""):
         query = valid_query(query)
         key = os.getenv("ZEFRON_API_KEY", "").strip()
         if key:
             try:
                 import aiohttp
                 async with asyncio.timeout(18), aiohttp.ClientSession() as session:
-                    async for vid, title in self.candidates(query, generation):
+                    async for vid, title in self.candidates(query, generation, video_id):
                         data = await zefron_download(session, vid, key)
                         if data and generation == self.generation:
                             return data, "YouTube (Zefron) · " + title[:150]
@@ -693,7 +785,7 @@ class Player:
                 await event.reply("🩷  Searching YouTube via Telegram…", parse_mode=None)
             try:
                 async with asyncio.timeout(20):
-                    result = await self.relay_audio(query, generation)
+                    result = await self.relay_audio(query, generation, video_id)
                     if result:
                         return result
             except Exception as exc:
@@ -703,12 +795,43 @@ class Player:
         if event:
             await event.reply("🩷  Searching YouTube…", parse_mode=None)
         try:
-            result = await youtube(query)
+            result = await youtube(query, video_id) if video_id else await youtube(query)
         except asyncio.TimeoutError:
             raise PlayerNotice("YouTube timed out.") from None
         if generation != self.generation:
             raise PlayerNotice("Search cancelled.")
         return result
+
+    async def import_playlist(self, chat, requester, url, document, selection, generation):
+        if self.searching:
+            raise PlayerNotice("A music search is already in progress.")
+        self.searching = True
+        try:
+            if url:
+                entries = [item async for item in youtube_playlist(url)]
+            else:
+                if not 0 < (document.file.size or 0) <= 5_000_000:
+                    raise PlayerNotice("Choose a playlist export up to 5 MB.")
+                data = await asyncio.wait_for(document.download_media(file=bytes), 25)
+                entries = await asyncio.to_thread(spotify_tracks, data, document.file.name, selection)
+            if not entries:
+                raise PlayerNotice("No playable tracks found. Check playlist visibility or export columns.")
+            async with self.lock:
+                if generation != self.generation:
+                    raise PlayerNotice("Import cancelled.")
+                available = 100 - len(self.tracks)
+                if available <= 0:
+                    raise PlayerNotice("Queue full. Skip a track first.")
+                idle = not self.tracks
+                self.tracks.extend((title, Request(requester, vid, True))
+                                   for title, vid in entries[:available])
+                if idle:
+                    self.paused = False
+                    self.loading = asyncio.create_task(self.resolve_next(chat, *self.tracks[0]))
+        except asyncio.TimeoutError:
+            raise PlayerNotice("Playlist import timed out. Please retry.") from None
+        finally:
+            self.searching = False
 
     async def control(self, chat, action, event):
         found = None
@@ -728,9 +851,21 @@ class Player:
             if not self.tracks and self.searching:
                 return
         if action == "play":
+            generation = self.generation
             words = (getattr(event, "raw_text", "") or "").split(maxsplit=1)
             sender = await event.get_sender() if hasattr(event, "get_sender") else None
             requester = " ".join((getattr(sender, "first_name", None) or "Member").split())[:32]
+            arg = words[1].strip() if len(words) == 2 else ""
+            url = playlist_url(arg)
+            if url:
+                return await self.import_playlist(chat, requester, url, None, "", generation)
+            if not arg or arg.lower().startswith("spotify "):
+                doc = getattr(event, "message", None)
+                if not getattr(doc, "file", None) and hasattr(event, "get_reply_message"):
+                    doc = await event.get_reply_message()
+                filename = getattr(getattr(doc, "file", None), "name", "") or ""
+                if filename.lower().endswith((".csv", ".json")):
+                    return await self.import_playlist(chat, requester, None, doc, arg[8:].strip(), generation)
             if len(words) == 2:
                 query = valid_query(words[1])
                 async with self.lock:
@@ -756,7 +891,7 @@ class Player:
                     raise PlayerNotice("Search cancelled.")
                 if len(self.tracks) >= 8:
                     raise PlayerNotice("Queue full. Skip a track first.")
-                track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
+                track = await self.encode(*found) if found else await self.prepare(doc)
                 name, path = track
                 source = "YouTube" if found else "Telegram"
                 if found and name.startswith(("Saved · ", "YouTube Relay · ", "YouTube (Zefron) · ")):
@@ -916,7 +1051,7 @@ def register(bot, command, is_admin, api_id, api_hash, db, owners):
                     return await notice("Music disabled in this group.")
                 parts = event.raw_text.split(maxsplit=1)
                 if len(parts) == 2:
-                    query = " ".join(parts[1].split())[:150]
+                    query = ("YouTube playlist" if "://" in parts[1] else " ".join(parts[1].split())[:150])
                     loading_card = await event.reply(
                         f"🖤  {lettering('Finding your song')}\n\n{query}\n🩷  ▃ ▂ ▅ █ ▃",
                         parse_mode=None, link_preview=False)
