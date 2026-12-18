@@ -58,7 +58,7 @@ def install(client):
     async def parse_card(message, parse_mode):
         if isinstance(message, str) and "\n" not in message and len(message) < 450:
             if message.startswith(("🔎  Searching", "🎧  Checking", "Playback failed", "Voice player offline",
-                                   "No matching full", "SoundCloud timed", "Only group admins can control",
+                                   "No playable YouTube", "YouTube ", "Only group admins can control",
                                    "The queue is", "Queue full", "A music search", "Saved for the music group")):
                 message = "🎧  " + lettering("Music") + "\n\n" + message
             elif message.startswith(("✅", "⚠️", "❌", "ℹ️", "💔", "⏳", "📌", "🛡")):
