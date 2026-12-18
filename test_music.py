@@ -10,6 +10,36 @@ from telethon import events
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_zefron_audio_and_limits(self):
+        from voice_player import zefron_download
+        session = Mock()
+        result = NS(status=200, content_type="audio/mp4", content_length=None)
+        session.get.return_value = AsyncMock()
+        session.get.return_value.__aenter__.return_value = result
+        async def chunks(size):
+            yield b"0000ftyp" + bytes(12000)
+        result.content = NS(iter_chunked=chunks)
+        vid = "kffacxfA7G4"
+        audio = await zefron_download(session, vid, "dummy")
+        self.assertEqual(audio.video_id, vid)
+        args = session.get.call_args.kwargs
+        self.assertFalse(args["allow_redirects"])
+        self.assertEqual(args["params"]["url"], "https://www.youtube.com/watch?v=" + vid)
+        for status, mime, size in [(403, "audio/mp4", None), (200, "text/html", None),
+                                   (200, "audio/mp4", 20000001), (200, "audio/mp4", 15000)]:
+            result.status, result.content_type, result.content_length = status, mime, size
+            self.assertIsNone(await zefron_download(session, vid, "dummy"))
+
+    async def test_zefron_priority(self):
+        from unittest.mock import patch
+        async def titles(*args):
+            yield {"id": "kffacxfA7G4", "title": "Justin Bieber - Baby ft. Ludacris"}
+        with patch.dict("os.environ", ZEFRON_API_KEY="dummy"), patch("voice_player.flat_titles", titles), \
+                patch("voice_player.zefron_download", AsyncMock(return_value=b"song")):
+            data, name = await self.p.find_song("baby by justin bieber", None, 0)
+            self.assertEqual(data, b"song")
+            self.assertTrue(name.startswith("YouTube (Zefron) · "))
+
     async def test_group_music_access(self):
         import sqlite3
         import re
