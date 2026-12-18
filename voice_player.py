@@ -390,6 +390,8 @@ class Player:
             return TITLE + "\n\n🎵 " + status + "\n" + GUIDE, [[Button.inline("Refresh", b"vc:panel")], self.auto_row(), close]
         name, path = self.tracks[0]
         total, source, requester = self.details.get(path, (0, "Telegram", "Member"))
+        if source == "YouTube (Zefron)":
+            source = "YouTube"
         count = len(self.tracks) - 1
         if queue:
             lines = ["🎶  " + lettering("Play Queue"), "", ("⌛ " if self.loading else "▶  ") + name]
