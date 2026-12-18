@@ -10,6 +10,77 @@ from telethon import events
 
 
 class MusicTests(unittest.IsolatedAsyncioTestCase):
+    def test_playlist_link_validation(self):
+        from voice_player import playlist_url
+        self.assertEqual(playlist_url("https://music.youtube.com/watch?v=abc&list=PL1234567890&si=secret"),
+                         "https://www.youtube.com/playlist?list=PL1234567890")
+        for link in ["http://youtube.com/playlist?list=PL1234567890",
+                     "https://youtube.com.example.com/?list=PL1234567890",
+                     "https://youtube.com/?list=../../bad", "https://open.spotify.com/playlist/abc"]:
+            with self.assertRaises(PlayerNotice):
+                playlist_url(link)
+
+    def test_spotify_exports(self):
+        from voice_player import spotify_tracks
+        csv = b'\xef\xbb\xbfTrack Name,Artist Name(s)\n"Song, one","Artist;Guest"\nTwo,Next\n'
+        self.assertEqual(spotify_tracks(csv, "songs.csv"), [("Artist - Song, one", ""), ("Next - Two", "")])
+        data = b'{"playlists":[{"name":"A","items":[]},{"name":"B","items":[{"episode":{}},{"track":{"trackName":"Baby","artistName":"Justin Bieber"}}]}]}'
+        with self.assertRaises(PlayerNotice):
+            spotify_tracks(data, "Playlist1.json")
+        self.assertEqual(spotify_tracks(data, "Playlist1.json", "b"), [("Justin Bieber - Baby", "")])
+        with self.assertRaises(PlayerNotice):
+            spotify_tracks(b'{', "bad.json")
+
+    async def test_playlist_exact_ids_and_radio(self):
+        from unittest.mock import patch
+        p = self.p
+        p.encode = AsyncMock(side_effect=[("First", Mock()), ("Second", Mock())])
+        p.play = AsyncMock()
+        p.continue_radio = AsyncMock()
+        raw = (b'{"title":"First","id":"abcdefghijk"}\n{"title":"Private video","id":"zzzzzzzzzzz"}\n'
+               b'{"title":"Too long","id":"xxxxxxxxxxx","duration":901}\n{"title":"Second","id":"12345678901"}')
+        with patch.dict("os.environ", ZEFRON_API_KEY=""), patch("voice_player.run_search",
+                AsyncMock(return_value=(raw, b""))) as search, patch("voice_player.youtube",
+                AsyncMock(return_value=(b"data", "Song"))) as yt:
+            await p.control(-5, "play", NS(raw_text="/play https://youtube.com/playlist?list=PL1234567890"))
+            await p.loading
+            self.assertIn("--yes-playlist", search.await_args.args)
+            yt.assert_awaited_once_with("First", "abcdefghijk")
+            self.assertEqual(p.tracks[1][0], "Second")
+            await p.advance(-5, natural=True)
+            await p.loading
+            yt.assert_awaited_with("Second", "12345678901")
+            p.continue_radio.assert_not_awaited()
+            await p.advance(-5, natural=True)
+            await p.pending_auto
+            p.continue_radio.assert_awaited_once_with(-5, "Second")
+
+    async def test_spotify_reply_limit_and_order(self):
+        p = self.p
+        p.tracks = [("Existing", Mock())]
+        data = ("Track,Artist\n" + "".join(f"Track {i},Artist\n" for i in range(120))).encode()
+        doc = NS(file=NS(name="export.csv", size=len(data)), download_media=AsyncMock(return_value=data))
+        event = NS(raw_text="/play", get_reply_message=AsyncMock(return_value=doc))
+        await p.control(-5, "play", event)
+        self.assertEqual(len(p.tracks), 100)
+        self.assertEqual(p.tracks[-1][0], "Artist - Track 98")
+        self.assertLess(len(p.panel(-5, queue=True)[0]), 1024)
+        p.find_song = AsyncMock(return_value=(b"audio", "First"))
+        p.play = AsyncMock()
+        p.encode = AsyncMock(return_value=("First", Mock()))
+        await p.advance(-5, natural=True)
+        await p.loading
+        p.find_song.assert_awaited_once_with("Artist - Track 0", None, 0, "")
+
+    async def test_import_stop_cancels_pending_file(self):
+        async def fetch(**kwargs):
+            await self.p.control(-5, "end", None)
+            return b"Track,Artist\nOne,Two"
+        doc = NS(file=NS(name="a.csv", size=40), download_media=fetch)
+        with self.assertRaisesRegex(PlayerNotice, "cancelled"):
+            await self.p.control(-5, "play", NS(raw_text="/play", message=doc))
+        self.assertFalse(self.p.tracks)
+
     def test_player_source_label(self):
         self.p.tracks = [("Baby", "song")]
         for source, label in [("YouTube (Zefron)", "YouTube"), ("Telegram", "Telegram")]:

@@ -1214,7 +1214,7 @@ HELP_PAGES = {
     11: ("🎮 Games", [
         "/music — Voice chat player",
         "/auth /deauth — Enable or disable group music (owner)",
-        "/play — Song title or reply to audio",
+        "/play — Song or YouTube playlist link. Reply to audio or Spotify CSV/JSON with /play.",
         "/queue /pause /resume /skip /end",
         "/loop /shuffle — Repeat or mix",
         "/autoplay — Toggle related songs after the queue",
