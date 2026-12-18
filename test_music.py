@@ -12,7 +12,7 @@ from telethon import events
 class MusicTests(unittest.IsolatedAsyncioTestCase):
     def test_player_source_label(self):
         self.p.tracks = [("Baby", "song")]
-        for source, label in [("YouTube (Zefron)", "YouTube"), ("SoundCloud", "SoundCloud")]:
+        for source, label in [("YouTube (Zefron)", "YouTube"), ("Telegram", "Telegram")]:
             self.p.details["song"] = (193, source, "Kai")
             caption = self.p.panel(-5)[0]
             self.assertIn(label + "  ·  3:13", caption)
@@ -256,21 +256,15 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.tracks[0][0], "Local")
         p.play.assert_awaited_once_with(-5)
 
-    async def test_slow_youtube_does_not_block_match(self):
-        import asyncio
+    async def test_failed_relay_uses_direct_youtube(self):
         from unittest.mock import patch
-        stopped = asyncio.Event()
-        async def slow(query):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-        with patch("voice_player.youtube", slow), patch("voice_player.soundcloud",
-                AsyncMock(return_value=(b"track", "SoundCloud · Song"))):
-            result = await asyncio.wait_for(self.p.find_song("Song", NS(reply=AsyncMock()),
-                                            self.p.generation), 4)
-        self.assertEqual(result[0], b"track")
-        self.assertTrue(stopped.is_set())
+        self.p.user = Mock()
+        self.p.relay_audio = AsyncMock(return_value=None)
+        with patch.dict("os.environ", ZEFRON_API_KEY="", AVIKU_RELAY="1"), \
+                patch("voice_player.youtube", AsyncMock(return_value=(b"track", "Song"))) as yt:
+            self.assertEqual(await self.p.find_song("Song", None, 0), (b"track", "Song"))
+            self.p.relay_audio.assert_awaited_once()
+            yt.assert_awaited_once_with("Song")
 
     async def test_cancel_search(self):
         from unittest.mock import patch
@@ -323,46 +317,22 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
             p.encode.assert_awaited_once_with(b"sound", "Saved · Some Title")
             self.assertEqual(p.saved_path("../escape").parent, p.library)
 
-    async def test_automatic_fallback_and_cooldown(self):
+    async def test_youtube_failure_leaves_queue_empty_and_allows_retry(self):
         from unittest.mock import patch
         from voice_player import SignInRequired
-        e = NS(raw_text="/play Artist Song", reply=AsyncMock())
+        event = NS(raw_text="/play Artist Song", reply=AsyncMock())
         p = self.p
-        p.encode = AsyncMock(return_value=("SoundCloud · Song", Mock()))
+        p.encode = AsyncMock(return_value=("Song", Mock()))
         p.play = AsyncMock()
-        with patch("voice_player.youtube", AsyncMock(side_effect=SignInRequired("sign-in"))) as yt, \
-             patch("voice_player.soundcloud", AsyncMock(return_value=(b"track", "SoundCloud · Song"))) as sc:
-            await p.control(-5, "play", e)
-            await p.control(-5, "play", e)
-            yt.assert_awaited_once_with("Artist Song")
+        with patch.dict("os.environ", ZEFRON_API_KEY=""), patch("voice_player.youtube",
+                AsyncMock(side_effect=[SignInRequired("sign-in"), (b"track", "Song")])) as yt:
+            with self.assertRaisesRegex(PlayerNotice, "sign-in"):
+                await p.control(-5, "play", event)
+            self.assertFalse(p.tracks)
+            self.assertFalse(p.searching)
+            await p.control(-5, "play", event)
+            self.assertEqual(yt.await_count, 2)
             p.play.assert_awaited_once_with(-5)
-            self.assertEqual(len(p.tracks), 2)
-            await p.control(-5, "skip", None)
-            await p.loading
-            self.assertEqual(sc.await_count, 2)
-            yt.assert_awaited_once()
-
-    def test_soundcloud_match(self):
-        from voice_player import matches
-        entry = dict(title="Perfect", uploader="Ed Sheeran", duration=240,
-                     webpage_url="https://soundcloud.com/edsheeran/perfect")
-        self.assertTrue(matches("ed sheeran perfect", entry))
-        for overrides in [dict(duration=30), dict(duration=901), dict(title="Perfect Remix"),
-                          dict(title="Perfect (Cover)"), dict(title="Perfect Snippet"),
-                          dict(webpage_url="https://example.org/song"), dict(uploader="Someone else")]:
-            self.assertFalse(matches("Ed Sheeran Perfect", dict(entry, **overrides)))
-        self.assertTrue(matches("perfect remix", dict(entry, title="Perfect remix")))
-
-    async def test_fallback_skips_bad_download(self):
-        import json
-        from unittest.mock import patch
-        from voice_player import soundcloud
-        rows = [dict(title="Song", duration=210, webpage_url="https://soundcloud.com/artist/" + k)
-                for k in ("first", "second")]
-        output = "\n".join(map(json.dumps, rows)).encode()
-        with patch("voice_player.run_search", AsyncMock(return_value=(output, b""))), \
-             patch("voice_player.download", AsyncMock(side_effect=[(None,"unavailable"),(b"track","Song")])):
-            self.assertEqual(await soundcloud("Song"), (b"track", "SoundCloud · Song"))
 
     def test_language_radio(self):
         from voice_player import radio_choices, HITS
@@ -426,10 +396,12 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(p.pending_auto)
         self.assertFalse(p.tracks)
 
-    async def test_playing_serializes_search(self):
+    async def test_youtube_timeout_during_playback(self):
         from unittest.mock import patch
         p = self.p
         p.tracks = [("First", Mock())]
-        with patch("voice_player.youtube", AsyncMock(side_effect=asyncio.TimeoutError)), \
-             patch("voice_player.soundcloud", AsyncMock(return_value=(b"ok", "SoundCloud · Second"))):
-            self.assertEqual((await p.find_song("Second", None, 0))[0], b"ok")
+        with patch.dict("os.environ", ZEFRON_API_KEY=""), \
+                patch("voice_player.youtube", AsyncMock(side_effect=asyncio.TimeoutError)):
+            with self.assertRaisesRegex(PlayerNotice, "YouTube timed out"):
+                await p.find_song("Second", None, 0)
+            self.assertEqual(p.tracks[0][0], "First")

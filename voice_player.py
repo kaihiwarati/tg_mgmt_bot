@@ -18,7 +18,7 @@ from aviku_ui import Button, lettering
 from telethon.sessions import StringSession
 
 TITLE = "🖤  𝑨𝒗𝒊𝒌𝒖 𝑴𝒖𝒔𝒊𝒄  🩷"
-GUIDE = ("Start a group voice chat. Try /play song name for YouTube or SoundCloud, or reply to audio "
+GUIDE = ("Start a group voice chat. Try /play song name for YouTube, or reply to audio "
          "with /play.\n\n/music · /queue · /pause · /resume · /skip · /autoplay · /end\n"
          "Members can /play. Admins control playback. Up to 8 tracks, 20 MB and 15 minutes each.")
 
@@ -91,10 +91,10 @@ async def download(source, selector, minimum, timeout):
             "--no-simulate", "--print", "after_move:%(id)s\t%(title)s", "--fixup", "never",
             "-o", str(output), "--", source, timeout=timeout)
         if not result.strip() or not output.is_file() or not 0 < output.stat().st_size <= 20_000_000:
-            return None, youtube_error(errors) if source.startswith("ytsearch") else "Unavailable"
+            return None, youtube_error(errors)
         data = await asyncio.to_thread(output.read_bytes)
         video_id, sep, title = result.decode("utf8", "replace").strip().partition("\t")
-        if sep and source.startswith("ytsearch") and re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
+        if sep and re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
             data = AudioData(data, video_id)
         return data, title if sep else video_id
 
@@ -119,22 +119,6 @@ async def youtube(query):
 def words(text):
     normalized = unicodedata.normalize("NFKC", text.casefold())
     return set(re.findall(r"[^\W_]+", normalized))
-
-
-def matches(query, entry):
-    title = entry.get("title") or ""
-    artist = entry.get("uploader") or ""
-    duration = entry.get("duration") or 0
-    url = entry.get("webpage_url") or ""
-    if not (35 < duration <= 900) or not re.fullmatch(r"https://soundcloud\.com/[\w-]+/[\w-]+", url):
-        return False
-    requested = words(query) - {"official", "video", "audio", "lyrics", "by", "music"}
-    actual = words(title)
-    variants = {"remix", "cover", "slowed", "sped", "nightcore", "instrumental", "karaoke",
-                "bootleg", "rework", "mashup", "edit", "live", "flip", "acoustic", "reverb"}
-    if actual & {"preview", "snippet", "teaser"} or (actual & variants) - requested:
-        return False
-    return bool(requested & actual) and requested <= (actual | words(artist))
 
 
 def artist_first(query):
@@ -196,31 +180,6 @@ def radio_choices(title, history):
         track_key(hit.split(" - ")[1]) <= old for old in recent)]
     random.shuffle(choices)
     return sorted(choices, key=lambda hit: words(hit.split(" - ")[0]) <= words(title))
-
-
-async def soundcloud(query):
-    query = valid_query(query)
-    try:
-        async with asyncio.timeout(22):
-            results, _ = await run_search("--flat-playlist", "--dump-json", "--", "scsearch12:" + artist_first(query), timeout=10)
-            attempts = 0
-            for line in results.splitlines():
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not matches(query, entry):
-                    continue
-                attempts += 1
-                data, title = await download(entry["webpage_url"],
-                    "bestaudio[format_id!*=preview][filesize<=?20000000]", 35, 12)
-                if data:
-                    return data, "SoundCloud · " + title
-                if attempts >= 3:
-                    break
-    except asyncio.TimeoutError:
-        raise PlayerNotice("SoundCloud timed out. Try again in a moment.")
-    raise PlayerNotice("No matching full track available on SoundCloud. Try the artist and title.")
 
 
 def clock(seconds):
@@ -311,7 +270,6 @@ class Player:
         self.slice_path = None
         self.skip_note = ""
         self.refresh = None
-        self.retry_youtube = 0
         self.radio_lang = "English"
         self.autoplay = True
         self.pending_auto = None
@@ -581,11 +539,11 @@ class Player:
                 except (PlayerNotice, asyncio.TimeoutError, OSError):
                     continue
             else:
-                raise PlayerNotice("Providers unavailable")
+                raise PlayerNotice("YouTube unavailable")
             async with self.lock:
                 if task is not self.pending_auto or self.tracks or self.searching:
                     return
-                source = "SoundCloud" if name.startswith("SoundCloud · ") else "YouTube"
+                source = "YouTube"
                 if name.startswith(("YouTube Relay · ", "YouTube (Zefron) · ")):
                     source = name.split(" · ", 1)[0]
                 name = name.removeprefix(source + " · ")
@@ -620,7 +578,7 @@ class Player:
                     return
                 name, path = await self.encode(data, title)
                 source = "YouTube"
-                if name.startswith(("SoundCloud · ", "Saved · ", "YouTube Relay · ", "YouTube (Zefron) · ")):
+                if name.startswith(("Saved · ", "YouTube Relay · ", "YouTube (Zefron) · ")):
                     source, name = name.split(" · ", 1)
                 self.details[path] = (duration(path), source, request.requester)
                 self.tracks[0] = (name, path)
@@ -742,57 +700,15 @@ class Player:
                 print("Music relay:", type(exc).__name__)
             if generation != self.generation:
                 raise PlayerNotice("Search cancelled.")
-        if time.monotonic() < self.retry_youtube:
-            if event:
-                await event.reply("🩷  Searching SoundCloud…", parse_mode=None)
-            try:
-                return await soundcloud(query)
-            except PlayerNotice:
-                if generation != self.generation:
-                    raise PlayerNotice("Search cancelled.")
-                return await youtube(query)
-
         if event:
-            await event.reply("🩷  Searching for a full track…", parse_mode=None)
-        # Avoid two simultaneous downloaders competing with voice playback.
-        if self.tracks and not self.loading:
-            try:
-                async with asyncio.timeout(12):
-                    return await youtube(query)
-            except (PlayerNotice, asyncio.TimeoutError) as exc:
-                if isinstance(exc, SignInRequired):
-                    self.retry_youtube = time.monotonic() + 900
-                if generation != self.generation:
-                    raise PlayerNotice("Search cancelled.")
-                return await soundcloud(query)
-        yt = asyncio.create_task(youtube(query))
-        tasks = [yt]
+            await event.reply("🩷  Searching YouTube…", parse_mode=None)
         try:
-            # Give direct YouTube time to finish before trying another provider.
-            done, _ = await asyncio.wait(tasks, timeout=12 if self.user else 1.5)
-            pending = set(tasks)
-            while pending:
-                if generation != self.generation:
-                    raise PlayerNotice("Search cancelled.")
-                for task in tasks:
-                    if task not in done:
-                        continue
-                    pending.remove(task)
-                    try:
-                        return task.result()
-                    except PlayerNotice as exc:
-                        if task is yt and isinstance(exc, SignInRequired):
-                            self.retry_youtube = time.monotonic() + 900
-                        if len(tasks) == 2 and not pending:
-                            raise
-                if len(tasks) == 1:
-                    tasks.append(asyncio.create_task(soundcloud(query)))
-                    pending.add(tasks[-1])
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            result = await youtube(query)
+        except asyncio.TimeoutError:
+            raise PlayerNotice("YouTube timed out.") from None
+        if generation != self.generation:
+            raise PlayerNotice("Search cancelled.")
+        return result
 
     async def control(self, chat, action, event):
         found = None
@@ -843,7 +759,7 @@ class Player:
                 track = await self.encode(*found) if found else await self.prepare(await event.get_reply_message())
                 name, path = track
                 source = "YouTube" if found else "Telegram"
-                if found and name.startswith(("SoundCloud · ", "Saved · ", "YouTube Relay · ", "YouTube (Zefron) · ")):
+                if found and name.startswith(("Saved · ", "YouTube Relay · ", "YouTube (Zefron) · ")):
                     source, name = name.split(" · ", 1)
                 self.details[path] = (duration(path), source, requester)
                 self.tracks.append((name, path))
