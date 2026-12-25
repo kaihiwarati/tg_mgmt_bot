@@ -26,3 +26,12 @@ desktop.ini
 .vscode/
 .idea/
 *.swp
+
+# Local virtual environments and database copies
+.venv/
+*.db
+*.db-*
+*.sqlite*
+*.session-*
+.env.*
+!.env.example

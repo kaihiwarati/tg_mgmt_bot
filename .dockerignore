@@ -1,0 +1,15 @@
+.git
+.github
+**/.env
+**/.env.*
+**/*.session*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+data
+bot.log
+venv
+.venv
+env
+__pycache__
+*.pyc
