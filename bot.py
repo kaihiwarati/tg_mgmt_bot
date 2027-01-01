@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import aiohttp
+import media_guard
 from telethon.errors import MessageNotModifiedError
 from telethon import TelegramClient, events
 from aviku_ui import Button, install, lettering
@@ -1030,6 +1031,39 @@ async def preview(event, action):
         await styled_send(event.reply, caption, buttons=reaction_keys(action))
 
 
+def nsfw_mode(chat):
+    return get_setting(chat, "antinsfw", "on")
+
+
+@client.on(events.NewMessage(incoming=True))
+@client.on(events.MessageEdited(incoming=True))
+async def guard_media(event):
+    if await media_guard.moderate(event, nsfw_mode):
+        raise events.StopPropagation
+
+
+@client.on(command(pattern=r"^/(?:antinsfw|nsfw|antinude|antinudes)(?:@\w+)?(?:\s+(on|off|strict|status))?$"))
+async def cmd_antinsfw(event):
+    if not event.is_group:
+        return await event.reply("Use /antinsfw in a group.")
+    if not await require_admin(event):
+        return
+    mode = (event.pattern_match.group(1) or "status").lower()
+    if mode != "status":
+        set_setting(event.chat_id, "antinsfw", mode)
+    try:
+        perms = await client.get_permissions(event.chat_id, "me")
+        rights = getattr(perms, "admin_rights", None)
+        allowed = perms.is_creator or getattr(perms, "delete_messages", False) or getattr(rights, "delete_messages", False)
+        status = "Delete Messages enabled" if allowed else "Grant Aviku the Delete Messages permission"
+    except Exception:
+        status = "Check Aviku’s Delete Messages permission"
+    await event.reply(f"🛡 **Media protection · {nsfw_mode(event.chat_id).upper()}**\n{status}\n\n"
+                      "On removes likely nudity. Strict also removes unscannable media, including files over 20 MB. "
+                      "Videos are sampled. Admin posts are checked too.",
+                      buttons=admin_view(event.chat_id, "nsfw")[1])
+
+
 @client.on(command(pattern=r"^/reactions(?:@\w+)?$"))
 async def cmd_reactions(event):
     await event.reply("🎬 **Reaction studio**\n\nTap a button for a solo preview. "
@@ -1146,6 +1180,7 @@ HELP_PAGES = {
     ]),
     3: ("🔴 Anti-Spam", [
         "/antiflood [on/off] [n]",
+        "/antinsfw [on/strict/off/status] — Filter nudity",
         "/antiraid [on/off] — Alert at 5 joins in 60 seconds",
         "/dashboard — Group settings",
     ]),
@@ -1608,15 +1643,17 @@ def leaderboard(chat):
 
 
 def dashboard_view(chat):
+    protection = nsfw_mode(chat)
     limit = get_setting(chat, "antiflood")
     flood = f"{limit} / 10s" if limit else "Off"
     raid = "On" if get_setting(chat, "antiraid") else "Off"
     greetings = get_setting(chat, "greetings", "on")
     text = (f"🛡 **Group settings**\n\nAnti-flood · {flood}\nJoin alerts · {raid}\n"
-            f"Warning limit · {warn_limit(chat)}\nGreetings · {greetings}\n\n"
+            f"Media protection · {protection}\nWarning limit · {warn_limit(chat)}\nGreetings · {greetings}\n\n"
             "Choose a setting to see its options. Only admins can make changes.")
     return text, [
         [tap(f"🌊 Flood · {flood}", "flood"), tap(f"🚨 Alerts · {raid}", "raid")],
+        [tap(f"🛡 Anti-NSFW · {protection}", "nsfw")],
         [tap(f"⚠️ Warns · {warn_limit(chat)}", "warn"), tap(f"👋 Greet · {greetings}", "greet")],
         [tap("📊 Activity", "activity"), Button.inline("🔎 Filter guide", b"help:5")],
         home_row(),
@@ -1624,6 +1661,7 @@ def dashboard_view(chat):
 
 
 OPTIONS = {
+    "nsfw": ("antinsfw", "🛡 Media protection", "On removes likely nudity. Strict also removes media that cannot be scanned, including files over 20 MB. Videos are sampled. Requires Delete Messages.", ("on", "strict", "off")),
     "flood": ("antiflood", "🌊 Anti-flood", "Messages in 10 seconds before a 10-minute mute.", ("off", "5", "8", "12")),
     "raid": ("antiraid", "🚨 Join alerts", "Alert the group after 5 distinct joins in 60 seconds. No bans.", ("off", "on")),
     "warn": ("warn_limit", "⚠️ Warning limit", "Warnings before a member is muted.", ("2", "3", "5", "10")),
@@ -3114,6 +3152,8 @@ pending_perms: dict[tuple[int, int], dict] = {}
 
 
 async def request_consent(event, action: str):
+    if action == "sex" and event.is_group and nsfw_mode(event.chat_id) != "off":
+        return await event.reply("🛡 This reaction is disabled by media protection.")
     sender = await event.get_sender()
     uid, name = await resolve_target(event)
 
@@ -3173,6 +3213,8 @@ async def cb_permission(event):
     if not info_ or (info_["requester_id"], info_["target_id"], info_["action"]) != (requester_id, target_id, action):
         return await event.answer("This request has expired", alert=True)
     pending_perms.pop(key)
+    if action == "sex" and event.is_group and nsfw_mode(event.chat_id) != "off":
+        return await event.answer("Media protection is enabled.", alert=True)
     if choice == "no":
         await event.answer("Declined")
         return await styled_send(event.edit, closed_card(info_), buttons=None)

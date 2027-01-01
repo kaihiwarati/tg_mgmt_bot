@@ -11,3 +11,13 @@ In a group with music enabled, add Miku and start a voice chat.
 Aviku reads up to 100 YouTube entries or 100 valid Spotify rows and fills the available slots up to 100 total, including the current song. Imports preserve order. Regular requests keep the eight-track limit. Files must be at most 5 MB. Each track is limited to 15 minutes and 20 MB.
 
 Use `/queue` to preview upcoming tracks. Admins can use `/shuffle`, `/skip`, and `/end`. With autoplay on and loop off, recommendations start after the final playable track finishes.
+
+## Media protection
+
+Grant Aviku Delete Messages and make sure it receives group posts. In a group, admins can use /dashboard or /antinsfw status. /nsfw and /antinudes are aliases.
+
+- /antinsfw on (default) removes likely nudity, including in incoming admin posts. Unscannable files remain visible with a rate-limited notice.
+- /antinsfw strict lowers the threshold and also removes unscannable visual media. This includes oversized files, unsupported stickers and scan timeouts.
+- /antinsfw off disables scanning in that chat.
+
+New and edited visual posts up to 20 MB are checked locally with NudeNet. Video and GIF checks sample up to 12 frames. False positives and missed content are possible. The filter acts after posting, does not scan old history or private messages, and does not classify text or linked sites. It does not ban users.
