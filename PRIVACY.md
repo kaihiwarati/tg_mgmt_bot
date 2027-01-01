@@ -30,6 +30,7 @@ The Bot collects and stores the following types of data:
 - Usernames (only when a command explicitly references them)
 
 ### 2.3 Message Content
+- **Media protection:** When enabled, the bot downloads supported incoming group images and videos, including edits, for local nudity detection. It samples video frames and removes temporary scan files after processing. It does not forward these files to an outside moderation API or keep a moderation archive. Group notices do not include the flagged image or the sender’s name.
 - **Filters:** If a group admin creates a filter, the bot stores the associated keyword and response (text, photo, GIF, video, sticker, or voice message). Messages are only stored when an admin explicitly saves them as a filter.
 - **Games:** Votes in Would You Rather games are stored temporarily to display results.
 - **AFK:** The reason you provide when setting AFK status is stored until you return or manually clear it.

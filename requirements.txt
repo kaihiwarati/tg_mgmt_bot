@@ -5,3 +5,4 @@ py-tgcalls==3.0.1
 ntgcalls==3.0.7
 yt-dlp[default]==2026.12.12
 deno==2.9.9
+nudenet==3.4.2
