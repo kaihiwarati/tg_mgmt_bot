@@ -10,6 +10,8 @@ import media_guard as guard
 class MediaTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         guard._notice_at.clear()
+        guard._last_scan.clear()
+        guard._last_removal.clear()
         self.msg = NS(photo=True, video=False, gif=False, sticker=False,
                       file=NS(name="pic.jpg", mime_type="image/jpeg", size=400, duration=None),
                       download_media=AsyncMock(return_value=b"fixture"))
@@ -47,6 +49,13 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                 await guard.moderate(self.event, lambda _: "on")
         self.event.respond.assert_awaited_once()
         self.assertIn("Delete Messages", self.event.respond.await_args.args[0])
+
+    async def test_timings_are_private_to_each_chat(self):
+        with patch.object(guard, "inspect_media", AsyncMock(return_value=True)):
+            await guard.moderate(self.event, lambda _: "on")
+        self.assertIn("Last removal", guard.timing_status(-5))
+        self.assertIn("Last scan", guard.timing_status(-5))
+        self.assertNotIn("Last scan", guard.timing_status(-6))
 
     async def test_admin_controls(self):
         self.event.pattern_match = Mock()

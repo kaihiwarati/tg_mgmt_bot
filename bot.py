@@ -1060,7 +1060,8 @@ async def cmd_antinsfw(event):
         status = "Check Aviku’s Delete Messages permission"
     await event.reply(f"🛡 **Media protection · {nsfw_mode(event.chat_id).upper()}**\n{status}\n\n"
                       "On removes likely nudity. Strict also removes unscannable media, including files over 20 MB. "
-                      "Videos are sampled. Admin posts are checked too.",
+                      "Videos are sampled. Admin posts are checked too.\n\n"
+                      + media_guard.timing_status(event.chat_id),
                       buttons=admin_view(event.chat_id, "nsfw")[1])
 
 

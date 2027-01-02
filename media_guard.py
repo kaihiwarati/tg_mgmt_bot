@@ -11,6 +11,17 @@ EXPLICIT = {"FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED",
             "ANUS_EXPOSED", "FEMALE_BREAST_EXPOSED", "BUTTOCKS_EXPOSED"}
 _worker = asyncio.Semaphore(1)
 _notice_at = {}
+_last_scan = {}
+_last_removal = {}
+
+
+def timing_status(chat):
+    lines = []
+    if chat in _last_scan:
+        lines.append(f"Last scan (including wait and download) · {_last_scan[chat]:.2f}s")
+    if chat in _last_removal:
+        lines.append(f"Last removal (including scan) · {_last_removal[chat]:.2f}s")
+    return "\n".join(lines) or "No completed scans since startup."
 
 
 @lru_cache(maxsize=1)
@@ -90,7 +101,10 @@ async def moderate(event, mode_for):
     mode = mode_for(event.chat_id)
     if mode == "off":
         return False
+    started = time.monotonic()
     result = await inspect_media(event.message, mode == "strict")
+    if result is not None:
+        _last_scan[event.chat_id] = time.monotonic() - started
     if mode_for(event.chat_id) != mode or result is False:
         return False
     if result is None and mode != "strict":
@@ -98,6 +112,7 @@ async def moderate(event, mode_for):
         return False
     try:
         await event.delete()
+        _last_removal[event.chat_id] = time.monotonic() - started
     except Exception as exc:
         print("Media removal failed:", type(exc).__name__)
         await notify(event, "permissions", "🛡 Couldn’t remove a flagged post. Admins, check Aviku’s Delete Messages permission.")
