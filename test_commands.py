@@ -27,6 +27,23 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                                answer=AsyncMock(), get_sender=AsyncMock(
                                    return_value=SimpleNamespace(first_name="Test", id=4)))
 
+    async def test_live_locks_and_permission_preservation(self):
+        rights = bot.ChatBannedRights(until_date=0, send_polls=True, invite_users=True)
+        api = AsyncMock()
+        api.get_entity.return_value = SimpleNamespace(default_banned_rights=rights)
+        with patch.object(bot, "client", api), patch.object(bot, "require_admin", AsyncMock(return_value=True)):
+            e = self.event()
+            await bot.cmd_locks(e)
+            self.assertIn("polls", e.reply.await_args.args[0])
+            api.assert_not_awaited()
+            await bot.cmd_lock(self.event("gifs"))
+            updated = api.await_args.args[0].banned_rights
+            self.assertTrue(updated.send_polls and updated.send_gifs and updated.invite_users)
+            api.side_effect = PermissionError()
+            await bot.cmd_lock(self.event("links"))
+            await bot.cmd_unlockall(self.event())
+            self.assertEqual([r[0] for r in bot.cur.execute("SELECT lock_type FROM locks")], ["gifs"])
+
     async def test_aviku_profile(self):
         e = self.event()
         e.message.message = "/profile"

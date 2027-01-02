@@ -1204,6 +1204,7 @@ HELP_PAGES = {
         "/lockall — Lock all",
         "/unlockall — Unlock all",
         "/lock <type> — Restrict content",
+        "/locks — Show current group restrictions",
     ]),
     7: ("⚠️ Warn & Tag", [
         "/warn — Warn user",
@@ -2655,14 +2656,26 @@ LOCK_TYPES = {
 }
 
 
-async def _apply_locks(chat_id: int):
-    cur.execute("SELECT lock_type FROM locks WHERE chat_id=?", (chat_id,))
-    types = [r["lock_type"] for r in cur.fetchall()]
-    kwargs = {}
-    for t in types:
-        kwargs.update(LOCK_TYPES.get(t, {}))
-    rights = ChatBannedRights(until_date=0, **kwargs)
-    await client(EditChatDefaultBannedRightsRequest(chat_id, rights))
+async def _group_rights(chat_id):
+    chat = await client.get_entity(chat_id)
+    return chat.default_banned_rights or ChatBannedRights(until_date=0)
+
+
+@client.on(command(pattern=r"^/locks(?:@\w+)?$"))
+async def cmd_locks(event):
+    if not await require_admin(event):
+        return
+    try:
+        rights = await _group_rights(event.chat_id)
+    except Exception:
+        return await event.reply(error("Cannot read group permissions", "Check my group access."))
+    active = [name for name, flags in LOCK_TYPES.items()
+              if any(getattr(rights, flag, False) for flag in flags)]
+    await event.reply(success("Group locks", [
+        ("Messaging", "Admins only" if rights.send_messages else "Open"),
+        ("Locked types", ", ".join(active) or "None"),
+        ("Available", ", ".join(LOCK_TYPES)),
+    ]))
 
 
 @client.on(command(pattern=r"^/lock(?:@\w+)?\s+(\w+)$"))
@@ -2673,9 +2686,15 @@ async def cmd_lock(event):
     t = event.pattern_match.group(1).lower()
     if t not in LOCK_TYPES:
         return await event.reply(error(f"Unknown lock", f"Try: {', '.join(LOCK_TYPES)}"))
+    try:
+        rights = await _group_rights(chat_id)
+        for flag in LOCK_TYPES[t]:
+            setattr(rights, flag, True)
+        await client(EditChatDefaultBannedRightsRequest(chat_id, rights))
+    except Exception:
+        return await event.reply(error("Could not lock " + t, "Check my permission to restrict members."))
     cur.execute("INSERT OR IGNORE INTO locks VALUES(?,?)", (chat_id, t))
     conn.commit()
-    await _apply_locks(chat_id)
     await event.reply(success(f"Locked: {t}"))
 
 
@@ -2710,11 +2729,9 @@ async def cmd_unlockall(event):
         return
     chat_id = event.chat_id
     try:
-        # Clear any stored lock flags in DB
+        await client(EditChatDefaultBannedRightsRequest(chat_id, ChatBannedRights(until_date=0)))
         cur.execute("DELETE FROM locks WHERE chat_id=?", (chat_id,))
         conn.commit()
-        # Reset all restrictions
-        await client(EditChatDefaultBannedRightsRequest(chat_id, ChatBannedRights(until_date=0)))
         await event.reply(success("Chat unlocked"))
     except Exception as e:
         await event.reply(error("Failed", str(e)))
