@@ -30,6 +30,19 @@ def detector():
     return NudeDetector()
 
 
+async def warm_up():
+    def prime():
+        import numpy as np
+        detector().detect(np.zeros((320, 320, 3), dtype=np.uint8))
+
+    # Serialize initialization with real scans so only one model is loaded.
+    async with _worker:
+        try:
+            await asyncio.to_thread(prime)
+        except Exception as exc:
+            print("Media warmup unavailable:", type(exc).__name__)
+
+
 def visual(msg):
     f = msg.file
     mime = (getattr(f, "mime_type", "") or "").lower()

@@ -4385,6 +4385,7 @@ start_music = register_music(client, command, is_admin, API_ID, API_HASH, conn, 
 
 async def main():
     global BOT_USERNAME, BOT_ID
+    warmup_task = asyncio.create_task(media_guard.warm_up())
     # Clean up broken media references from before the msg: refactor
     try:
         cur.execute("DELETE FROM filters WHERE file_id IS NOT NULL AND file_id NOT LIKE 'msg:%'")

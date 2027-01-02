@@ -50,6 +50,14 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.event.respond.assert_awaited_once()
         self.assertIn("Delete Messages", self.event.respond.await_args.args[0])
 
+    async def test_warmup_uses_blank_frame(self):
+        with patch.object(guard, "detector") as model:
+            await guard.warm_up()
+            frame = model.return_value.detect.call_args.args[0]
+            self.assertEqual(frame.shape, (320, 320, 3))
+            self.assertFalse(frame.any())
+        self.assertFalse(guard._worker.locked())
+
     async def test_timings_are_private_to_each_chat(self):
         with patch.object(guard, "inspect_media", AsyncMock(return_value=True)):
             await guard.moderate(self.event, lambda _: "on")
