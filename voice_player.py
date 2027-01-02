@@ -308,26 +308,38 @@ async def waveform(path):
 async def zefron_download(session, vid, key):
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
         return
-    params = {"url": "https://www.youtube.com/watch?v=" + vid, "type": "audio", "api_key": key}
-    async with session.get("https://3-25-100-233.sslip.io/download", params=params,
-                           allow_redirects=False) as response:
-        if response.status != 200:
-            print("Zefron HTTP", response.status)
+    import aiohttp
+    params = {"url": vid, "type": "audio", "api_key": key}
+    timeout = aiohttp.ClientTimeout(total=12, connect=4, sock_read=6)
+    for attempt in range(3):
+        try:
+            async with session.get("https://yt.zefronapi.me/download", params=params,
+                                   timeout=timeout, allow_redirects=False) as response:
+                if response.status == 200:
+                    return await _read_zefron_audio(response, vid)
+                if response.status not in (408, 500, 502, 503, 504):
+                    return
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+        if attempt < 2:
+            await asyncio.sleep(0.5 * (attempt + 1))
+
+
+async def _read_zefron_audio(response, vid):
+    if not response.content_type.startswith(("audio/", "video/", "application/octet-stream")):
+        return
+    if (response.content_length or 0) > 20_000_000:
+        return
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        if len(data) + len(chunk) > 20_000_000:
             return
-        if not response.content_type.startswith(("audio/", "video/", "application/octet-stream")):
-            return
-        if (response.content_length or 0) > 20_000_000:
-            return
-        data = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            if len(data) + len(chunk) > 20_000_000:
-                return
-            data.extend(chunk)
-        if len(data) < 10240 or (response.content_length and len(data) != response.content_length):
-            return
-        if (data[4:8] == b"ftyp" or data.startswith((b"ID3", b"OggS", b"fLaC", b"RIFF",
-                bytes.fromhex("1a45dfa3"))) or (data[0] == 255 and data[1] & 224 == 224)):
-            return AudioData(data, vid)
+        data.extend(chunk)
+    if len(data) < 10240 or (response.content_length and len(data) != response.content_length):
+        return
+    if (data[4:8] == b"ftyp" or data.startswith((b"ID3", b"OggS", b"fLaC", b"RIFF",
+            bytes.fromhex("1a45dfa3"))) or (data[0] == 255 and data[1] & 224 == 224)):
+        return AudioData(data, vid)
 
 
 class Player:

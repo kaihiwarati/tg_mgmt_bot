@@ -103,7 +103,15 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audio.video_id, vid)
         args = session.get.call_args.kwargs
         self.assertFalse(args["allow_redirects"])
-        self.assertEqual(args["params"]["url"], "https://www.youtube.com/watch?v=" + vid)
+        self.assertEqual(session.get.call_args.args[0], "https://yt.zefronapi.me/download")
+        self.assertEqual(args["params"], {"url": vid, "type": "audio", "api_key": "dummy"})
+        from unittest.mock import patch
+        session.get.return_value.__aenter__.side_effect = [
+            asyncio.TimeoutError(), NS(status=503), result]
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
+            self.assertEqual((await zefron_download(session, vid, "dummy")).video_id, vid)
+            self.assertEqual(sleep.await_count, 2)
+        session.get.return_value.__aenter__.side_effect = None
         for status, mime, size in [(403, "audio/mp4", None), (200, "text/html", None),
                                    (200, "audio/mp4", 20000001), (200, "audio/mp4", 15000)]:
             result.status, result.content_type, result.content_length = status, mime, size
